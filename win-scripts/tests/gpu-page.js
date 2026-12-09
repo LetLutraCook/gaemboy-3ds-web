@@ -1,0 +1,1 @@
+await new Promise(r=>setTimeout(r,1500)); const t=(document.querySelector('info-view')?.shadowRoot?.textContent || document.body.innerText || ''); const i=t.indexOf('Log Messages'); return [t.length, t.slice(i, i+3000)];

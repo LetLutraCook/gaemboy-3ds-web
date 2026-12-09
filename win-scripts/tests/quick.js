@@ -1,0 +1,1 @@
+return { perf: document.getElementById('s-perf')?.textContent, speed: document.getElementById('s-speed')?.textContent, ms: document.getElementById('s-ms')?.textContent, vsync: window.__gb3ds.vsync, log: (document.getElementById('log')?.textContent||'').split(String.fromCharCode(10)).filter(l=>/error|Error|TypeError|watchdog/.test(l)).slice(-5) };

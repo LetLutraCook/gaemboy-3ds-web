@@ -1,0 +1,1 @@
+const t=(document.querySelector('info-view')?.shadowRoot?.textContent||''); const i=t.indexOf('Log Messages'); const lines=t.slice(i).split(/\n|(?=\[\d+:\d+:)|(?=GpuProcessHost)/).filter(l=>l.trim() && !/EGL display|GLDisplayEGL|slow to compile|implicit truncation|fakepath|^\s*$/.test(l)); return [lines.length, lines.slice(-30)];

@@ -1,0 +1,1 @@
+const gl = document.createElement('canvas').getContext('webgl2'); const oc = new OffscreenCanvas(4,4).getContext('webgl2'); return { page: gl.getSupportedExtensions().includes('KHR_parallel_shader_compile'), offscreen: oc.getSupportedExtensions().includes('KHR_parallel_shader_compile') };

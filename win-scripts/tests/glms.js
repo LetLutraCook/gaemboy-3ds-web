@@ -1,0 +1,1 @@
+window.__gb3ds.resetHitch(); await new Promise(r=>setTimeout(r,5000)); const h=window.__gb3ds.hitch; const per=Object.entries(h.glMsByName).map(([k,ms])=>[k,+(ms/h.ticks).toFixed(3),+((h.glByName[k]||0)/h.ticks).toFixed(1)]).sort((a,b)=>b[1]-a[1]); return {ticks:h.ticks, msPerFrame:+(per.reduce((a,b)=>a+b[1],0)).toFixed(2), top: per.slice(0,16)};

@@ -1,0 +1,121 @@
+Changes made to GAEMBOY 3DS Web (commit 6b6285e) and Azahar (commit 11eceda + GAEMBOY's patches) for this build.
+Licensed under the GNU GPL v3 or later, like GAEMBOY 3DS Web.
+
+Build (Emscripten 7.0.3, Windows):
+- src/common/web_util.cpp: added #include <cstdlib>.
+- All C++ files are compiled with a forced include of <algorithm> <cstdlib> <cstring> <exception> <memory>
+  <string> <type_traits> <utility> <vector>: Emscripten 7's libc++ no longer provides them transitively.
+- Link flags export WORKERFS and IDBFS (-sEXPORTED_RUNTIME_METHODS), since Emscripten 6.0.13 removed FS.filesystems.
+
+Web frontend:
+- gaemboy3ds-worker.js: mounts WORKERFS/IDBFS from the module exports, falling back to FS.filesystems.
+- azahar-web/frontend/gaemboy3ds_web.cpp: the 60 fps pacer keeps its deadline when a frame runs slightly late
+  so later frames catch up (resyncs only after falling 6+ frames behind). Before, every late frame was lost,
+  holding NSMB2 at 82-88% speed on a GeForce GT 710 even though each frame needed only ~9 ms.
+- gaemboy3ds-page.js / index.html / gaemboy3ds-ui.css: controller (XInput) indicator next to the Menu button,
+  and View + Menu (Select + Start) pressed together send HOME, since Windows' Game Bar takes the Guide button.
+- src/video_core/shader/generator/glsl_shader_decompiler.cpp (+ .h): optional if-chain form of PICA jump
+  tables (if (jmp_to == N) blocks in a loop, jumps use continue) instead of a switch inside a loop.
+  Direct3D's FXC compiler, used by ANGLE on Windows, hit an internal error on NSMB2's switch-based vertex
+  shader and the WebGL context was lost right after the intro. Used only when WebGL runs on Direct3D;
+  other backends keep the switch, which runs faster on the GPU.
+- Direct3D only (renderer_opengl/gl_shader_util, gl_shader_manager, gl_rasterizer; shader_gen.h,
+  glsl_shader_gen.cpp): byte/short vertex attributes get integer shader inputs (glVertexAttribIPointer,
+  like Azahar's Vulkan backend) and the formats are part of the shader key. With float inputs ANGLE
+  recompiled every vertex shader synchronously at its first draw (~0.7 s each on a GeForce GT 710),
+  which froze NSMB2 for up to 84 s in total on the way to the first level. 3-component integer
+  attributes are read as 4 components with w forced to 1 (AttribLoadFlags::OneW), because Direct3D has
+  no 3-component 8/16-bit formats and ANGLE would otherwise convert them on the CPU at every draw.
+- azahar-web/frontend/gaemboy3ds_web.cpp: --int-attribs=0|1 overrides the Direct3D detection (testing).
+
+Smoothness and speed (measured on a GeForce GT 710 with a fixed 17 s World 1-1 replay from a save state):
+- gaemboy3ds-page.js: vertex/index/uniform data is uploaded with glBufferSubData into one ring buffer
+  (--stream=ring) instead of a new buffer per upload, except on Apple devices (ANGLE on Metal copies a
+  buffer that the GPU is still reading). Frames more than 25 ms apart: 81-264 per replay before, 1-7 after;
+  frames shown on the expected display refresh: 70 % before, 95 % after. ?stream=ring|orphan overrides.
+- renderer_opengl/gl_rasterizer.cpp (+ .h), web build only: skips vertex attribute pointers, default
+  attribute values and uniform buffer ranges that are already set: ~2900 WebGL calls per frame down to
+  ~1500-2000 (each one is work in the browser's GPU process).
+- azahar-web/frontend/gaemboy3ds_web.cpp: the frame loop moved to gaemboy3ds-worker.js (exported
+  gb3ds_run_frame). Its waits sleep only as long as the OS timer is reliably on time and spin the rest
+  (Windows wakes timed waits on a ~15.6 ms tick, making frames randomly late). ?vsync=1 tries pacing on the
+  page's display refreshes instead (off by default: on Chromium the page and the worker canvas then wait on
+  each other and drop to ~30 Hz on a slow GPU).
+- azahar-web/frontend/gaemboy3ds_web.cpp: Azahar's disk shader cache is off (WebGL has no program binaries;
+  it only wrote files the save sync copied to IndexedDB). The web shader warm-up list is unchanged.
+- gaemboy3ds-audio.js: keeps a 45-150 ms cushion that grows after underruns and shrinks back while playback
+  is clean, follows the emulator's speed with a gentle rate adjustment (at most 0.6 %), and fades out/in
+  around an underrun instead of clicking.
+- Diagnostics: window.__gb3ds.hitch (frame gaps), .vsync (refreshes per shown frame), .audio (underruns),
+  .state('save'|'load', slot) for benchmarks; ?glperf=2 counts WebGL calls by name.
+
+Shader hitches, crashes, Super Mario 3D Land, touch pad:
+- renderer_opengl/gl_shader_util.cpp: the list of seen shader programs (warmed up at the next start) stores
+  each shader source once (web-shaders-<game>.bin, one list per game, up to 12 MB of sources / 768
+  programs; the old 4 MB list held ~133 programs and kept evicting them). Older lists are migrated.
+  Programs with identical sources are linked once and shared (often 80+ of ~100 per game).
+- gl_shader_util.cpp / gl_shader_manager.cpp: warmed-up programs are fully finalized (uniforms bound)
+  before the game needs them; without KHR_parallel_shader_compile (ANGLE on Vulkan) the warm-up links
+  one program per few frames instead of all at once. Result on the GT 710, D3D11: in World 1-1 replays
+  no frame over 50 ms after the first visit (was 100-700 ms stalls on new effects).
+- Crash "Fatal Error encountered (1)" repeated every frame: the NVIDIA driver on this PC occasionally
+  faults (Windows log nvlddmkm event 13), the browser loses the WebGL context and the core stops. Now the
+  frame loop stops, the game's saves are stored at once, one clear message asks to reload, and a repeated
+  core message is logged once with a count.
+- Super Mario 3D Land (.3ds) boots and runs full speed (~7 ms per frame in World 1-1).
+- gaemboy3ds-touch.js / index.html / gaemboy3ds-ui.css: touch pad reorganized into a left-thumb cluster
+  (L, ZL, Select, Circle Pad, D-pad) and a right-thumb cluster (ZR, R, Start, C-Stick, A/B/X/Y). On
+  touch devices in landscape (iPad, rotated phones) the clusters sit on either side of the screen. The
+  D-pad is 8-way and can be rolled without lifting the thumb; face buttons can be slid across, and a
+  press between two presses both (e.g. A+B). Circle Pad has a small dead zone. Light vibration on press
+  where supported (Android). With a physical controller connected the touch pad hides; tap the
+  "Controller" indicator to show it again.
+
+New 3DS skin, status pill, audio on slow devices:
+- gaemboy3ds-audio.js: when the emulator runs below full speed (measured from how fast audio arrives),
+  playback switches to a pitch-preserving time stretch (WSOLA) instead of draining, fading out and
+  refilling once a second (the steady on-off heard on the iPad). Offline test at 60-90 % speed: no gaps,
+  pitch unchanged (before: one dropout per second and up to 20 % lower pitch).
+- gaemboy3ds-ui.css: Delta-style New 3DS skin. Portrait: controls on a console-body panel under the screen;
+  landscape: floating, slightly translucent controls beside the screen. One-piece D-pad, grooved Circle
+  Pad, C-Stick nub, face buttons in the New 3DS colours (A red, B yellow, X blue, Y green).
+- Status pill in the game header (fades in only while something is happening): start-up, shader warm-up
+  with a progress bar and count, new shaders being built, sustained slowdown with the current speed.
+  The core reports warm-up progress through three new SharedState fields.
+- serve-lan.py: HTTPS server for devices on the local network (local CA in lan-cert/, private download
+  page for the dumps). Pages opened with ?report=1 post a performance summary every 10 s to
+  reports/device-reports.jsonl.
+- Touch pad feel: buttons stand on a visible edge and sink onto it when pressed (down in 45 ms, up in
+  110 ms); the D-pad is one piece that rocks toward the pressed direction(s); the Circle Pad knob is
+  grabbed where it is (no jump to the touch point), tracks the thumb 1:1 with analog output and springs
+  back to the centre on release.
+- The D-pad sits in a cross-shaped socket and sinks into it (and tilts) when pressed; face buttons keep
+  their colour when pressed and only sink; the edge under every button shrinks and grows back smoothly
+  (pressed and released states now share the same shadow layers, so they animate); Circle Pad knob is a
+  smooth disc without grooves.
+- gl_rasterizer.cpp (web): indices always go to WebGL as 16-bit and triangle fans as triangle lists
+  (Metal and Direct3D support neither, so ANGLE rebuilt an index buffer on every such draw; 57 % of the
+  NSMB2 world map's ~300 draws per frame used 8-bit indices). ?idx16=0 turns it off. A [draw-mix] log
+  line every 10 s counts 8-bit-index, fan and unaligned-vertex-layout draws.
+- gl_rasterizer.cpp (web): indexed draws and fans are now expanded on the CPU into plain triangle draws
+  (vertices copied in index order, all attribute streams interleaved so the attribute pointers stay the
+  same from draw to draw). No index buffer upload at all: NSMB2 world map 796 -> 600 bufferData and
+  196 -> 0 drawElements per frame. ?idx16=2 (default) expanded, 1 = 16-bit indices, 0 = as the game
+  sends them. Corrupted top screen / missing Mario after loading a save state also happens with
+  ?idx16=0, so it is a separate, older bug in state loading.
+- 2026-12-09 checkpoint (on USB 16:20). Lighting/fog LUTs: every update fills a fresh texture from a
+  pool of 128 (--lut=2, default) instead of rewriting rows of one texture other draws of the frame read;
+  only changed tables are reconverted. WebGL instrumentation now wraps only rare/slow calls by default
+  (wrapping all ~1000 calls/frame cost ~18% of the emulator thread); ?glperf=2 / report mode wrap all.
+  Expanded-draw vertex gather uses fixed-size word copies. [frame-split] log line every 5 s
+  (?timing=2 adds per-draw parts). trace-profile.mjs: browser-wide tracing profiler (works while the
+  worker is busy). Screen canvas masked to the two-screen shape (rounded top screen, bottom screen
+  square on top / rounded below, no black side areas).
+  Measured on this PC (Edge, D3D11), ms of emulator work per frame:
+    SM3DL World 1-1:   13.4 -> 10.6  (GPU commands 6.2 -> 3.9)
+    NSMB2 world map:   12.2 -> 9.4   (orphan upload mode, as on the iPad)
+- iPad confirmed (2026-12-09): NSMB2 world map 43 fps / 71% (?lut=0) -> 60 fps / 100% with the LUT pool.
+  The pool (128 textures) is now created at startup with one shared nearest sampler on the LUT unit
+  instead of 4 texParameteri per texture: creating it mid-game froze the iPad for ~1.4 s.
+  Remaining iPad stutters: single trivial WebGL calls blocking ~250 ms now and then (likely WebKit's
+  GPU-process command stream filling up during bursts).

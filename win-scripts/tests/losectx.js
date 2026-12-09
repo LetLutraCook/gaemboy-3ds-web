@@ -1,0 +1,1 @@
+window.__gb3ds.loseContext(); await new Promise(r=>setTimeout(r,6000)); const H=window.__gb3ds.logHistory; return { contextLost: window.__gb3ds.contextLost||0, notice: document.getElementById('notice')?.textContent, last: H.slice(-8).map(l=>l.slice(0,160)), fatal: H.filter(l=>/Fatal/.test(l)).length };

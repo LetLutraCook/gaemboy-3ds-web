@@ -1,0 +1,1 @@
+const t = performance.now(); const r = await window.__gb3ds.state('load', 3); window.__gb3ds.resetHitch(); return { ms: Math.round(performance.now() - t), slots: r.slots?.filter(s => s.exists).map(s => s.slot) };

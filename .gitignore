@@ -6,3 +6,12 @@ test-homebrew/
 build-azahar-wasm/
 build-azahar-wasm.*.log
 azahar-web/dist/
+
+# local-only: LAN HTTPS keys/token, device reports, logs
+win-scripts/lan-cert/
+win-scripts/reports/
+win-scripts/*.log
+*.3ds
+*.cia
+*.cci
+

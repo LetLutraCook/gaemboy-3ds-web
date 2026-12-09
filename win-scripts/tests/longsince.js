@@ -1,0 +1,1 @@
+return (document.getElementById('log')?.textContent||'').split(String.fromCharCode(10)).slice(window.__mark||0).filter(l=>/chiamata lenta|shader-time|Warming|warm-up finished/.test(l)).map(l=>l.replace(/Render.OpenGL <Info> video_core\/renderer_opengl\/gl_shader_manager.cpp:/,'').slice(0,120));

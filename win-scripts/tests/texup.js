@@ -1,0 +1,1 @@
+window.__gb3ds.resetHitch(); await new Promise(r=>setTimeout(r,3000)); const h=window.__gb3ds.hitch; return Object.entries(h.glByName).filter(([k])=>/tex/.test(k)).map(([k,n])=>[k,+(n/h.ticks).toFixed(1)]);

@@ -1,0 +1,1 @@
+const t=(document.body.innerText||''); const i=t.indexOf('Log Messages'); const log=t.slice(i); return log.split('\n').filter(l=>/lost|crash|watchdog|hang|terminat|exited|timeout|TDR|reset|context/i.test(l) && !/EGL display|GLDisplayEGL/.test(l)).slice(0,25);

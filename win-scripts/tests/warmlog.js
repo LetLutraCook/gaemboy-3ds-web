@@ -1,0 +1,1 @@
+return (document.getElementById('log')?.textContent||'').split(String.fromCharCode(10)).filter(l=>/warm-up finished|Warming|GL error|Error linking|migrated|shader cache/i.test(l)).map(l=>l.slice(l.indexOf(':',60)+1));

@@ -1,0 +1,1 @@
+const b=window.__gb3ds; return {started: b.startedAt, frames: b.frames.length, last: b.frames.slice(-1), speedEl: document.getElementById('s-speed').textContent, statusEl: document.getElementById('s-status').textContent, pill: document.getElementById('status-pill').outerHTML.slice(0,200)};

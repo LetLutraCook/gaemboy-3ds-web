@@ -1,0 +1,1 @@
+const host = document.querySelector('info-view'); const root = host?.shadowRoot; const t = (root ? root.textContent : document.body.innerText) || ''; const parts = t.split(/(?=[A-Z][a-z]+ )/); return { len: t.length, hits: t.match(/.{0,80}(parallel|crash|GL_RENDERER|Disabled Extensions)[^]{0,200}/gi)?.slice(0,8) };

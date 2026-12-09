@@ -1,0 +1,1 @@
+const L=(document.getElementById('log')?.textContent||'').split(String.fromCharCode(10)); const out=[]; L.forEach((l,i)=>{ if(/Error linking|warm-up/.test(l)) out.push(...L.slice(i,i+6).map(x=>x.slice(0,200))); }); return out.slice(0,30);
