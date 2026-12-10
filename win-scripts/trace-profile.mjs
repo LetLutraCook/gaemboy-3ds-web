@@ -46,5 +46,18 @@ for (const r of rows.slice(0, 3)) {
   console.log(`== thread ${r.tid}: ${r.busy} busy of ${r.total} samples`);
   const list = [...r.self.entries()].sort((a, b) => b[1] - a[1]).slice(0, Number(top));
   for (const [name, n] of list) console.log(`${(100 * n / r.busy).toFixed(1).padStart(5)}%  ${name}`);
+  // CALLERS=<name>: the most common 4-deep caller chains of that function
+  if (process.env.CALLERS) {
+    const p = profiles.get(r.pid); const chains = new Map();
+    for (const s of p.samples) {
+      let n = p.nodes.get(s);
+      if (!n || n.callFrame?.functionName !== process.env.CALLERS) continue;
+      const names = [];
+      for (let i = 0; i < 4 && n?.parent; i++) { n = p.nodes.get(n.parent); names.push(n?.callFrame?.functionName || '?'); }
+      const k = names.map((x) => x.slice(0, 60)).join(' < '); chains.set(k, (chains.get(k) || 0) + 1);
+    }
+    console.log(`-- callers of ${process.env.CALLERS}`);
+    for (const [k, n] of [...chains].sort((a, b) => b[1] - a[1]).slice(0, 6)) console.log(`${n}  ${k}`);
+  }
 }
 process.exit(0);

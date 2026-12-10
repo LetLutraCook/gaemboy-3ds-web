@@ -17,7 +17,7 @@ source "${EMSDK:-$HOME/emsdk}/emsdk_env.sh" >/dev/null 2>&1
 CFLAGS="-pthread -fwasm-exceptions -sSUPPORT_LONGJMP=wasm -ffile-prefix-map=$ROOT/= -ffile-prefix-map=$HOME/="
 LINK_FLAGS="-pthread -fwasm-exceptions -sSUPPORT_LONGJMP=wasm \
  -sPTHREAD_POOL_SIZE=navigator.hardwareConcurrency+8 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sOFFSCREENCANVAS_SUPPORT=1 \
- -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=1024MB -sMAXIMUM_MEMORY=4GB \
+ -sALLOW_MEMORY_GROWTH=1 -sALLOW_TABLE_GROWTH=1 -sINITIAL_MEMORY=1024MB -sMAXIMUM_MEMORY=4GB \
  -sSTACK_SIZE=8MB -sDEFAULT_PTHREAD_STACK_SIZE=2MB \
  -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=createGaemboy3DS -sENVIRONMENT=web,worker \
  -sFORCE_FILESYSTEM=1 -lworkerfs.js -lidbfs.js \

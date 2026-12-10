@@ -1,0 +1,1 @@
+return window.__gb3ds.logHistory.filter(l=>/frame-split/.test(l)).map(l=>l.replace(/ \| draws.*/,'').replace(/.*\[frame-split\] /,'').replace(/^(\S+).*?([\d.]+) ms\/frame.*cpu\/os ([\d.]+)/,'$2 total, cpu $3'));

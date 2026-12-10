@@ -45,6 +45,10 @@ namespace VideoCore::WebTiming {
 extern double ms[7]; // video_core/web_timing.h: GPU commands, transfers, present, draw parts
 extern bool per_draw;
 }
+namespace Core::FastInterp::WasmJit {
+extern int g_mode; // core/arm/fastinterp/fastinterp_wasmjit.cpp
+extern int g_off_mask;
+}
 namespace OpenGL {
 extern int g_web_stream_mode; // gl_stream_buffer.cpp
 extern int g_web_shader_mode; // gl_shader_util.cpp
@@ -805,6 +809,11 @@ int main(int argc, char** argv) {
         if (std::strncmp(argv[i], "--idx16=", 8) == 0) OpenGL::g_web_index16 = std::atoi(argv[i] + 8);
         if (std::strcmp(argv[i], "--timing=2") == 0) VideoCore::WebTiming::per_draw = true;
         if (std::strncmp(argv[i], "--lut=", 6) == 0) OpenGL::g_web_lut_mode = std::atoi(argv[i] + 6);
+        if (std::strncmp(argv[i], "--jitoff=", 9) == 0) Core::FastInterp::WasmJit::g_off_mask = std::atoi(argv[i] + 9);
+        if (std::strncmp(argv[i], "--jit=", 6) == 0) {
+            Core::FastInterp::WasmJit::g_mode = std::atoi(argv[i] + 6);
+            std::printf("[gaemboy] ARM block compiler: mode %d\n", Core::FastInterp::WasmJit::g_mode);
+        }
         if (std::strncmp(argv[i], "--shader-cache-id=", 18) == 0) {
             // Hex only: it becomes part of a file name.
             std::string id = argv[i] + 18;

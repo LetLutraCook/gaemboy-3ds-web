@@ -389,6 +389,10 @@ function boot(file) {
   if (new URLSearchParams(location.search).get('timing') === '2') extraArgs.push('--timing=2');
   { const lut = new URLSearchParams(location.search).get('lut');
     extraArgs.push(`--lut=${lut === '0' || lut === '1' ? lut : 2}`); }
+  // ?jit=1 compiles hot ARM blocks to WebAssembly; ?jit=2 also checks each compiled block against
+  // the interpreter (slow, logs "[jit] mismatch" lines).
+  { const jit = new URLSearchParams(location.search).get('jit');
+    if (/^[12]$/.test(jit || '')) extraArgs.push(`--jit=${jit}`); }
   // ?shaders=sync disables background shader linking (default: async, draws skipped until ready).
   if (new URLSearchParams(location.search).get('shaders') === 'sync') extraArgs.push('--shaders=sync');
   let offscreen = null;

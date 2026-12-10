@@ -214,12 +214,15 @@ index a2bbc01dc..aed9a03be 100644
  
  namespace Common {
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
-index 814863e52..d2c1caaa8 100644
+index 814863e52..65593e658 100644
 --- a/src/core/CMakeLists.txt
 +++ b/src/core/CMakeLists.txt
-@@ -577,6 +577,13 @@ if (NOT MSVC)
+@@ -576,7 +576,16 @@ if (NOT MSVC)
+         arm/fastinterp/fastinterp_decode.cpp
          arm/fastinterp/fastinterp_flags.h
          arm/fastinterp/fastinterp_types.h
++        arm/fastinterp/fastinterp_wasmjit.cpp
++        arm/fastinterp/fastinterp_wasmjit.h
      )
 +    # GAEMBOY wasm: FastInterp needs the cycle table even when Dynarmic is not built
 +    if (NOT ("x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE))
@@ -232,10 +235,36 @@ index 814863e52..d2c1caaa8 100644
  
  if (CITRA_USE_PRECOMPILED_HEADERS)
 diff --git a/src/core/arm/fastinterp/fastinterp.cpp b/src/core/arm/fastinterp/fastinterp.cpp
-index cd24691b6..fe9333b74 100644
+index cd24691b6..134eae27d 100644
 --- a/src/core/arm/fastinterp/fastinterp.cpp
 +++ b/src/core/arm/fastinterp/fastinterp.cpp
-@@ -64,8 +64,43 @@ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
+@@ -4,12 +4,17 @@
+ 
+ #include <bit>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
++#include <limits>
++#include <string>
++#include <vector>
+ 
+ #include "common/atomic_ops.h"
+ #include "common/logging/log.h"
+ #include "core/arm/dynarmic/arm_tick_counts.h"
+ #include "core/arm/fastinterp/fastinterp.h"
++#include "core/arm/fastinterp/fastinterp_wasmjit.h"
+ #include "core/core.h"
+ #include "core/core_timing.h"
+ #include "core/hle/kernel/svc.h"
+@@ -40,6 +45,7 @@ ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memor
+     state_.fpexc = 0;
+     state_.thumb_mode = false;
+     state_.page_pointers = empty_page_table; // Never null
++    WasmJit::SetMemory(&memory);
+ }
+ 
+ ARM_FastInterp::~ARM_FastInterp() = default;
+@@ -64,8 +70,60 @@ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
                pc, raw, state_.thumb_mode, GetCPSR());
  }
  
@@ -271,23 +300,71 @@ index cd24691b6..fe9333b74 100644
 +#define WEB_OPSTAT(op) ((void)0)
 +#endif
 +
++/// FNV-1a over the halfwords of [start, end): detects code changed behind the cache's back
++static u32 CodeSum(u8** page_pointers, u32 start, u32 end) {
++    u32 hash = 2166136261u;
++    for (u32 addr = start; addr < end; addr += 2) {
++        const u8* page = page_pointers[addr >> 12];
++        u16 half = 0;
++        if (page) {
++            std::memcpy(&half, page + (addr & 0xFFF), sizeof(half));
++        }
++        hash = (hash ^ half) * 16777619u;
++    }
++    return hash;
++}
++
  void ARM_FastInterp::Run() {
      halted_ = false;
 +#if defined(GB3DS_OPSTATS)
 +    WebOpstatsMaybePrint();
 +#endif
++    if (WasmJit::g_mode) {
++        WasmJit::MaybePrintStats();
++    }
  
      // Run until the timer slice is exhausted, flushing ticks to the timer per block so the
      // downcount stays live. This mirrors Dynarmic (which flushes incrementally via its
-@@ -94,6 +129,7 @@ void ARM_FastInterp::Run() {
+@@ -94,9 +152,29 @@ void ARM_FastInterp::Run() {
          }
          if (!cache_hit) {
              DecodeBlockInto(block, pc);
 +            cache_.MarkCode(block->start_pc, block->end_pc);
++            // A compiled block that was evicted earlier: reuse its function if the code
++            // bytes are unchanged
++            if (WasmJit::g_mode && WasmJit::Stashed(pc, block->IsThumb())) {
++                const u32 sum = CodeSum(state_.page_pointers, block->start_pc, block->end_pc);
++                block->jit_fn = WasmJit::Unstash(pc, block->IsThumb(), block->end_pc, sum);
++                block->jit_sum = sum;
++            }
          }
  
-         u64 executed = ExecuteBlock(block);
-@@ -159,6 +195,7 @@ void ARM_FastInterp::Step() {
+-        u64 executed = ExecuteBlock(block);
++        u64 executed;
++        if (block->jit_fn > 1) {
++            executed = RunCompiled(block);
++        } else if (block->jit_fn == 0 && WasmJit::g_mode &&
++                   block->exec_count >= WasmJit::COMPILE_THRESHOLD && block->IsHot()) {
++            // Hot block reached the compile threshold (after ReoptimizeHotBlock ran at
++            // HOT_BLOCK_THRESHOLD): compile it once; 1 marks blocks that stay interpreted
++            block->jit_fn = WasmJit::Compile(*block, WasmJit::g_mode == 2);
++            block->jit_sum = CodeSum(state_.page_pointers, block->start_pc, block->end_pc);
++            executed = block->jit_fn > 1 ? RunCompiled(block) : ExecuteBlock(block);
++        } else {
++            executed = ExecuteBlock(block);
++        }
+ 
+         if (executed == 0 && !halted_ && state_.PC() == pc &&
+             block->instructions[0].opcode == Opcode::Invalid) {
+@@ -131,6 +209,7 @@ void ARM_FastInterp::Step() {
+         // Create a single-instruction block for stepping
+         bool was_hit;
+         block = cache_.LookupOrAllocate(pc, was_hit);
++        block->ReleaseJit();
+         block->inst_count = 0;
+ 
+         u32 inst = ReadMemory32(pc);
+@@ -159,6 +238,7 @@ void ARM_FastInterp::Step() {
          term.cond = 0xE;
          block->inst_count = slot + 1;
          block->end_pc = pc + 4;
@@ -295,7 +372,23 @@ index cd24691b6..fe9333b74 100644
      }
  
      u64 executed = ExecuteBlock(block);
-@@ -558,6 +595,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+@@ -542,6 +622,15 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+     constexpr u32 MAX_CHAINS = 16;
+     u32 chain_count = 0;
+ 
++    // With the block compiler on, never chain into a block that is compiled or
++    // due for compiling: it must be entered from Run(), which calls the
++    // compiled function. no_chain_ runs exactly one block (verify mode).
++    const bool jit_on = WasmJit::g_mode != 0;
++    const auto chain_ok = [jit_on](const BasicBlock* b) {
++        return !jit_on || b->jit_fn == 1 ||
++               (b->jit_fn == 0 && b->exec_count < WasmJit::COMPILE_THRESHOLD);
++    };
++
+     // PC lives in this local (register-allocated); state_.regs[15] is not kept
+     // current inside a block. That's safe because decode guarantees no handler
+     // reads regs[15] as a source operand (such reads are folded to constants at
+@@ -558,6 +647,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
  #define DISPATCH()                                                                                 \
      do {                                                                                           \
          ++inst;                                                                                    \
@@ -303,15 +396,231 @@ index cd24691b6..fe9333b74 100644
          goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
      } while (0)
  
+@@ -790,11 +880,11 @@ chain:
+     SYNC_PC();
+ 
+     // Try to chain to the next block instead of returning to Run()
+-    if (chain_count < MAX_CHAINS) {
++    if (chain_count < MAX_CHAINS && !no_chain_) {
+         u32 next_pc = local_pc;
+ 
+         // Self-loop fast path: branch back to the same block (tight loops)
+-        if (next_pc == block->start_pc) {
++        if (next_pc == block->start_pc && chain_ok(block)) {
+             chain_count++;
+             block->exec_count++;
+             inst = block->instructions.data();
+@@ -806,7 +896,8 @@ chain:
+ 
+         // Fast path: use cached chain target if it matches
+         BasicBlock* next = block->chain_target;
+-        if (next && next->start_pc == next_pc && next->IsThumb() == state_.thumb_mode) {
++        if (next && next->start_pc == next_pc && next->IsThumb() == state_.thumb_mode &&
++            chain_ok(next)) {
+             chain_count++;
+             block->exec_count++;
+             block = next;
+@@ -820,7 +911,7 @@ chain:
+         // Slow path: look up next block
+         // Only cache if we don't already have a chain_target (don't thrash on alternating branches)
+         next = cache_.Lookup(next_pc);
+-        if (next && next->IsThumb() == state_.thumb_mode) {
++        if (next && next->IsThumb() == state_.thumb_mode && chain_ok(next)) {
+             if (!block->chain_target) {
+                 block->chain_target = next; // Cache for next time
+             }
+@@ -866,6 +957,130 @@ done:
+     return executed;
+ }
+ 
++// ============================================================================
++// Compiled blocks (fastinterp_wasmjit.h)
++// ============================================================================
++
++u64 ARM_FastInterp::RunCompiled(BasicBlock* block) {
++    // Compiled code reads and writes the packed flags only
++    state_.lazy_flags.Materialize();
++    auto fn = reinterpret_cast<WasmJit::JitFn>(static_cast<uintptr_t>(block->jit_fn));
++    if (WasmJit::g_mode == 2) {
++        return VerifyCompiled(block, fn);
++    }
++    // Chain straight from compiled block to compiled block (up to 16, like the
++    // interpreter) instead of returning to Run() after each one.
++    constexpr u32 MAX_CHAINS = 16;
++    u64 ticks = 0;
++    const s64 downcount = timer->GetDowncount();
++    for (u32 chain = 0;; chain++) {
++        // Self-looping blocks may iterate while the timer slice lasts
++        state_.jit_budget = static_cast<s32>(std::clamp<s64>(
++            downcount - static_cast<s64>(ticks), 0, std::numeric_limits<s32>::max()));
++        ticks += fn(&state_);
++        if (chain + 1 >= MAX_CHAINS || WasmJit::g_mode == 4 || // 4: diagnostic, no chaining
++            static_cast<s64>(ticks) >= downcount) {
++            break;
++        }
++        // Successor: one of the two remembered ones, else a cache lookup. A remembered
++        // block may since have been evicted or re-decoded: start_pc and jit_fn say so.
++        const u32 pc = state_.regs[15];
++        BasicBlock* next = block->jit_next[0];
++        if (!next || next->start_pc != pc) {
++            next = block->jit_next[1];
++            if (!next || next->start_pc != pc) {
++                next = cache_.Lookup(pc);
++                if (!next) {
++                    break;
++                }
++                block->jit_next[1] = block->jit_next[0];
++                block->jit_next[0] = next;
++            }
++        }
++        if (next->jit_fn <= 1 || next->IsThumb() != state_.thumb_mode) {
++            break;
++        }
++        block = next;
++        fn = reinterpret_cast<WasmJit::JitFn>(static_cast<uintptr_t>(block->jit_fn));
++    }
++    return ticks;
++}
++
++// ?jit=2: run the compiled block, record its result, undo its stores, then run
++// the interpreter on the same block and compare. The interpreter's result is
++// kept; a block that differs is logged and stays interpreted from then on.
++u64 ARM_FastInterp::VerifyCompiled(BasicBlock* block, WasmJit::JitFn fn) {
++    const InterpreterState before = state_;
++    state_.jit_budget = 0; // one pass only: the interpreter runs the block once
++    WasmJit::JournalBegin();
++    const u32 jit_ticks = fn(&state_);
++    const InterpreterState jit = state_;
++    const std::vector<WasmJit::JournalEntry> stores = WasmJit::JournalEnd();
++    WasmJit::JournalUndo();
++    state_ = before;
++
++    no_chain_ = true;
++    const u64 ticks = ExecuteBlock(block);
++    no_chain_ = false;
++    state_.lazy_flags.Materialize();
++
++    std::string diff;
++    for (u32 r = 0; r < 16; r++) {
++        if (jit.regs[r] != state_.regs[r]) {
++            diff += fmt::format(" r{} {:08X}/{:08X}", r, jit.regs[r], state_.regs[r]);
++        }
++    }
++    if (jit.lazy_flags.nzcv != state_.lazy_flags.nzcv || jit.lazy_flags.op != FlagOp::None) {
++        diff += fmt::format(" nzcv {:08X}/{:08X}", jit.lazy_flags.nzcv, state_.lazy_flags.nzcv);
++    }
++    if (jit.thumb_mode != state_.thumb_mode) {
++        diff += fmt::format(" thumb {}/{}", jit.thumb_mode, state_.thumb_mode);
++    }
++    for (u32 i = 0; i < 64; i++) {
++        if (jit.vfp_regs[i] != state_.vfp_regs[i]) {
++            diff += fmt::format(" s{} {:08X}/{:08X}", i, jit.vfp_regs[i], state_.vfp_regs[i]);
++        }
++    }
++    if (jit.fpscr != state_.fpscr) {
++        diff += fmt::format(" fpscr {:08X}/{:08X}", jit.fpscr, state_.fpscr);
++    }
++    if (jit_ticks != ticks) {
++        diff += fmt::format(" ticks {}/{}", jit_ticks, ticks);
++    }
++    for (size_t i = 0; i < stores.size(); i++) {
++        const auto& st = stores[i];
++        bool overwritten = false;
++        for (size_t j = i + 1; j < stores.size(); j++) {
++            overwritten |= stores[j].addr == st.addr;
++        }
++        if (overwritten) {
++            continue;
++        }
++        const u32 now = st.size == 1   ? memory_.Read8(st.addr)
++                        : st.size == 2 ? memory_.Read16(st.addr)
++                                       : memory_.Read32(st.addr);
++        if (now != st.new_value) {
++            diff += fmt::format(" mem[{:08X}] {:X}/{:X}", st.addr, st.new_value, now);
++        }
++    }
++    if (!diff.empty()) {
++        WasmJit::CountMismatch();
++        static u32 logged = 0;
++        if (logged++ < 40) {
++            std::string ops;
++            for (u32 i = 0; i < block->inst_count; i++) {
++                const DecodedInst& in = block->instructions[i];
++                ops += fmt::format(" {}c{:X}", static_cast<u32>(in.opcode), in.cond);
++            }
++            std::printf("[jit] mismatch at %08X (jit/interp):%s | ops:%s\n", block->start_pc,
++                        diff.c_str(), ops.c_str());
++        }
++        block->ReleaseJit();
++        block->jit_fn = 1;
++    }
++    return ticks;
++}
++
+ // ============================================================================
+ // Condition Check
+ // ============================================================================
+@@ -1007,6 +1222,9 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
+ // ============================================================================
+ 
+ void ARM_FastInterp::ClearInstructionCache() {
++    if (WasmJit::g_mode) {
++        WasmJit::CountClear(false);
++    }
+     cache_.Clear();
+ }
+ 
+@@ -1031,7 +1249,10 @@ void ARM_FastInterp::SetPageTable(const std::shared_ptr<Memory::PageTable>& page
+     } else {
+         state_.page_pointers = empty_page_table; // Never null
+     }
+-    ClearInstructionCache();
++    if (WasmJit::g_mode) {
++        WasmJit::CountClear(true);
++    }
++    cache_.Clear();
+ }
+ 
+ std::shared_ptr<Memory::PageTable> ARM_FastInterp::GetPageTable() const {
+diff --git a/src/core/arm/fastinterp/fastinterp.h b/src/core/arm/fastinterp/fastinterp.h
+index bb1d46451..ae542b809 100644
+--- a/src/core/arm/fastinterp/fastinterp.h
++++ b/src/core/arm/fastinterp/fastinterp.h
+@@ -67,6 +67,10 @@ private:
+     /// Execute a single basic block, returns number of instructions executed
+     u64 ExecuteBlock(BasicBlock* block);
+ 
++    /// Run a block compiled to WebAssembly (fastinterp_wasmjit.h); returns ticks
++    u64 RunCompiled(BasicBlock* block);
++    u64 VerifyCompiled(BasicBlock* block, u32 (*fn)(InterpreterState*));
++
+     /// Decode a basic block into a pre-allocated block
+     void DecodeBlockInto(BasicBlock* block, u32 pc);
+ 
+@@ -135,6 +139,9 @@ private:
+ 
+     bool halted_{false};
+ 
++    /// Verify mode: ExecuteBlock runs exactly one block
++    bool no_chain_{false};
++
+     FusionStats fusion_stats_;
+ 
+     // Flag to disable hot block reoptimization (for benchmarking)
 diff --git a/src/core/arm/fastinterp/fastinterp_cache.h b/src/core/arm/fastinterp/fastinterp_cache.h
-index de26f9056..ec8878c40 100644
+index de26f9056..88ebe341f 100644
 --- a/src/core/arm/fastinterp/fastinterp_cache.h
 +++ b/src/core/arm/fastinterp/fastinterp_cache.h
-@@ -44,6 +44,17 @@ public:
+@@ -42,8 +42,22 @@ public:
+         for (auto& block : blocks_) {
+             block.inst_count = 0;
              block.chain_target = nullptr; // Prevent dangling pointers
++            WasmJit::g_free_reason = 3;
++            block.ReleaseJit();
          }
          std::memset(lru_state_.data(), 0, lru_state_.size());
 +        code_pages_.fill(0);
++        WasmJit::StashClear();
 +    }
 +
 +    /// Record that a decoded block covers [start_addr, end_addr). Must be called
@@ -325,7 +634,7 @@ index de26f9056..ec8878c40 100644
      }
  
      /// Invalidate cache entries whose decoded range intersects [start_addr, start_addr+length)
-@@ -52,7 +63,22 @@ public:
+@@ -52,7 +66,23 @@ public:
          // range: walk every entry and match on the block's own address range.
          // inst_count is zeroed so surviving pointers to the entry (chain
          // targets) fizzle instead of executing the stale decode.
@@ -345,25 +654,49 @@ index de26f9056..ec8878c40 100644
 +        if (!has_code) {
 +            return;
 +        }
++        WasmJit::StashInvalidate(start_addr, end_addr);
          for (size_t i = 0; i < CACHE_SIZE; ++i) {
              if (tags_[i] == INVALID_TAG) {
                  continue;
-@@ -63,6 +89,14 @@ public:
+@@ -61,6 +91,16 @@ public:
+                 tags_[i] = INVALID_TAG;
+                 blocks_[i].inst_count = 0;
                  blocks_[i].chain_target = nullptr;
-             }
-         }
++                WasmJit::g_free_reason = 1;
++                blocks_[i].ReleaseJit();
++            }
++        }
 +        // Every block overlapping a page fully inside the range was invalidated
 +        // above, so those pages hold no decoded code anymore.
 +        for (u32 page = first_page; page <= last_page; ++page) {
 +            const u64 page_start = static_cast<u64>(page) << PAGE_BITS;
 +            if (page_start >= start_addr && page_start + (u64{1} << PAGE_BITS) <= end_addr) {
 +                code_pages_[page >> 6] &= ~(u64{1} << (page & 63));
-+            }
-+        }
+             }
+         }
      }
+@@ -96,6 +136,11 @@ public:
+         u32 victim_way = GetLRUVictim(set_idx);
+         BasicBlock& block = blocks_[base + victim_way];
  
-     /// Look up a block by PC (returns nullptr if not found)
-@@ -149,6 +183,11 @@ private:
++        if (block.jit_fn > 1) {
++            WasmJit::Stash(block.start_pc, block.IsThumb(), block.end_pc, block.jit_sum,
++                           block.jit_fn);
++            block.jit_fn = 0;
++        }
+         tags_[base + victim_way] = pc;
+         block.start_pc = pc;
+         block.end_pc = pc;
+@@ -103,6 +148,8 @@ public:
+         block.exec_count = 0;
+         block.flags = 0;
+         block.chain_target = nullptr;
++        WasmJit::g_free_reason = 0;
++        block.ReleaseJit();
+ 
+         UpdateLRU(set_idx, victim_way);
+         return &block;
+@@ -149,6 +196,11 @@ private:
      std::array<u32, CACHE_SIZE> tags_;
      std::array<BasicBlock, CACHE_SIZE> blocks_;
      std::array<u8, CACHE_SETS> lru_state_;
@@ -375,6 +708,2372 @@ index de26f9056..ec8878c40 100644
  };
  
  } // namespace Core::FastInterp
+diff --git a/src/core/arm/fastinterp/fastinterp_decode.cpp b/src/core/arm/fastinterp/fastinterp_decode.cpp
+index 6804f0002..c0d05bee0 100644
+--- a/src/core/arm/fastinterp/fastinterp_decode.cpp
++++ b/src/core/arm/fastinterp/fastinterp_decode.cpp
+@@ -1300,6 +1300,8 @@ bool ARM_FastInterp::TryFuseThumb(DecodedInst& inst, u32 pc) {
+ }
+ 
+ void ARM_FastInterp::DecodeBlockInto(BasicBlock* block, u32 pc) {
++    WasmJit::g_free_reason = 2;
++    block->ReleaseJit(); // the decoded instructions are about to change
+     block->SetThumb(state_.thumb_mode);
+     block->inst_count = 0; // Reset before decoding (critical for re-decode on mode change)
+     block->chain_target = nullptr;
+diff --git a/src/core/arm/fastinterp/fastinterp_types.h b/src/core/arm/fastinterp/fastinterp_types.h
+index 18a6de596..59726caf2 100644
+--- a/src/core/arm/fastinterp/fastinterp_types.h
++++ b/src/core/arm/fastinterp/fastinterp_types.h
+@@ -594,6 +594,17 @@ constexpr u16 BLOCK_FLAG_REOPTIMIZED = 0x04; // Block has been reoptimized
+ /// Threshold for considering a block "hot" (frequently executed)
+ constexpr u32 HOT_BLOCK_THRESHOLD = 1000;
+ 
++namespace WasmJit {
++/// Releases a compiled block function (fastinterp_wasmjit.cpp)
++void Free(u32 fn);
++/// Keeps an evicted block's compiled function for when the block is decoded again
++void Stash(u32 pc, bool thumb, u32 end_pc, u32 sum, u32 fn);
++void StashClear();
++void StashInvalidate(u32 start, u64 end);
++/// Statistics: why the next Free happens (0 evicted, 1 invalidated, 2 re-decoded, 3 cleared)
++extern u32 g_free_reason;
++} // namespace WasmJit
++
+ /// Basic block of decoded instructions
+ struct BasicBlock {
+     u32 start_pc;   // Starting PC of this block
+@@ -609,6 +620,13 @@ struct BasicBlock {
+     // path and the other hot header fields share a cache line)
+     BasicBlock* chain_target; // Next block for chaining
+ 
++    // Web builds: table index of the compiled WebAssembly function
++    // (fastinterp_wasmjit.h): 0 = not compiled, 1 = cannot be compiled
++    u32 jit_fn{0};
++    u32 jit_sum{0}; // checksum of the code bytes when compiled (for the evicted-block stash)
++    // Compiled-to-compiled chaining: the last two successor blocks
++    BasicBlock* jit_next[2]{nullptr, nullptr};
++
+     // Decoded instructions (inline for cache locality)
+     std::array<DecodedInst, MAX_BLOCK_SIZE> instructions;
+ 
+@@ -630,6 +648,13 @@ struct BasicBlock {
+     void SetReoptimized() {
+         flags |= BLOCK_FLAG_REOPTIMIZED;
+     }
++    /// Drop the compiled function (the decoded instructions are changing or going away)
++    void ReleaseJit() {
++        if (jit_fn > 1) {
++            WasmJit::Free(jit_fn);
++        }
++        jit_fn = 0;
++    }
+ };
+ 
+ // ============================================================================
+@@ -703,6 +728,10 @@ struct InterpreterState {
+     u32 cp15_thread_uprw;
+     u32 cp15_thread_uro;
+ 
++    // Block compiler: ticks a compiled self-loop may run before returning (the
++    // timer's remaining downcount when the compiled block was entered)
++    s32 jit_budget{0};
++
+     // Execution state
+     bool thumb_mode;
+ 
+diff --git a/src/core/arm/fastinterp/fastinterp_wasmjit.cpp b/src/core/arm/fastinterp/fastinterp_wasmjit.cpp
+new file mode 100644
+index 000000000..beed3f5b6
+--- /dev/null
++++ b/src/core/arm/fastinterp/fastinterp_wasmjit.cpp
+@@ -0,0 +1,2209 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++// WebAssembly block compiler for FastInterp. See fastinterp_wasmjit.h.
++//
++// Code generation keeps guest registers r0-r15 in wasm locals for the whole
++// block (loaded at entry if read, stored at every exit if written) and tracks
++// the condition flags symbolically at compile time: after CMP the flags are
++// "the subtraction FA - FB = FR", and a following condition is tested with a
++// single comparison of FA and FB (EQ -> FA == FB, LT -> FA <s FB, ...). The
++// packed NZCV word is only built when it is really needed (block exits,
++// conditional flag-setters, conditions that need it).
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <fmt/format.h>
++#include "core/arm/fastinterp/fastinterp_wasmjit.h"
++#include "core/memory.h"
++
++#ifdef __EMSCRIPTEN__
++#include <emscripten.h>
++#endif
++
++namespace Core::FastInterp::WasmJit {
++
++int g_mode = 0;
++int g_off_mask = 0;
++
++namespace {
++
++Memory::MemorySystem* g_memory = nullptr;
++
++struct Stats {
++    u64 compiled = 0;
++    u64 rejected = 0;
++    u64 install_failed = 0;
++    u64 mismatches = 0;
++    u64 freed = 0;
++    u64 clears = 0;
++    u64 pt_clears = 0;
++    u64 code_bytes = 0;
++    double compile_ms = 0;
++    std::array<u32, static_cast<size_t>(Opcode::OpcodeCount)> reject_ops{};
++};
++Stats g_stats;
++
++// ---------------------------------------------------------------------------
++// Slow-path helpers, imported by every compiled module (unmapped pages, MMIO)
++// ---------------------------------------------------------------------------
++
++u32 SlowRead8(u32 addr) {
++    return g_memory->Read8(addr);
++}
++u32 SlowRead16(u32 addr) {
++    return g_memory->Read16(addr);
++}
++u32 SlowRead32(u32 addr) {
++    return g_memory->Read32(addr);
++}
++void SlowWrite8(u32 addr, u32 value) {
++    g_memory->Write8(addr, static_cast<u8>(value));
++}
++void SlowWrite16(u32 addr, u32 value) {
++    g_memory->Write16(addr, static_cast<u16>(value));
++}
++void SlowWrite32(u32 addr, u32 value) {
++    g_memory->Write32(addr, value);
++}
++
++std::vector<JournalEntry> g_journal;
++
++void JournalWrite8(u32 addr, u32 value) {
++    g_journal.push_back({addr, 1, g_memory->Read8(addr), value & 0xFF});
++    g_memory->Write8(addr, static_cast<u8>(value));
++}
++void JournalWrite16(u32 addr, u32 value) {
++    g_journal.push_back({addr, 2, g_memory->Read16(addr), value & 0xFFFF});
++    g_memory->Write16(addr, static_cast<u16>(value));
++}
++void JournalWrite32(u32 addr, u32 value) {
++    g_journal.push_back({addr, 4, g_memory->Read32(addr), value});
++    g_memory->Write32(addr, value);
++}
++
++#ifdef __EMSCRIPTEN__
++// Compiles the module bytes and installs its function into the indirect
++// function table (reusing freed slots). Returns the table index, 0 on failure.
++EM_JS(int, gb3ds_jit_install,
++      (const void* code, int size, int r8, int r16, int r32, int w8, int w16, int w32), {
++          try {
++              code >>>= 0;
++              var bytes = new Uint8Array(wasmMemory.buffer, code, size).slice();
++              var mod = new WebAssembly.Module(bytes);
++              var t = wasmTable;
++              var imports = {
++                  "m": wasmMemory,
++                  "r8": t.get(r8),
++                  "r16": t.get(r16),
++                  "r32": t.get(r32),
++                  "w8": t.get(w8),
++                  "w16": t.get(w16),
++                  "w32": t.get(w32)
++              };
++              var inst = new WebAssembly.Instance(mod, {"e": imports});
++              var free = globalThis.gb3dsJitFree || (globalThis.gb3dsJitFree = []);
++              var idx = free.length ? free.pop() : t.grow(1);
++              t.set(idx, inst.exports["f"]);
++              return idx;
++          } catch (e) {
++              if (!globalThis.gb3dsJitError) {
++                  globalThis.gb3dsJitError = 1;
++                  console.error("[jit] install failed: " + e);
++              }
++              return 0;
++          }
++      });
++
++EM_JS(void, gb3ds_jit_free, (int idx), {
++    wasmTable.set(idx, null);
++    (globalThis.gb3dsJitFree || (globalThis.gb3dsJitFree = [])).push(idx);
++});
++#endif
++
++// ---------------------------------------------------------------------------
++// WebAssembly encoding
++// ---------------------------------------------------------------------------
++
++enum ValType : u8 { I32 = 0x7F, I64 = 0x7E, F32 = 0x7D, F64 = 0x7C };
++
++namespace Op {
++constexpr u8 Unreachable = 0x00, Loop = 0x03, Br = 0x0C, BrIf = 0x0D, If = 0x04, Else = 0x05, End = 0x0B, Return = 0x0F, Call = 0x10,
++             Drop = 0x1A, Select = 0x1B, LocalGet = 0x20, LocalSet = 0x21, LocalTee = 0x22,
++             I32Load = 0x28, I64Load = 0x29, F32Load = 0x2A, F64Load = 0x2B, I32Load8U = 0x2D,
++             I32Load16U = 0x2F, I32Store = 0x36, F32Store = 0x38, F64Store = 0x39,
++             I32Store8 = 0x3A, I32Store16 = 0x3B, I32Const = 0x41, I64Const = 0x42,
++             I32Eqz = 0x45, I32Eq = 0x46, I32Ne = 0x47, I32LtS = 0x48, I32LtU = 0x49,
++             I32GtS = 0x4A, I32GtU = 0x4B, I32LeS = 0x4C, I32LeU = 0x4D, I32GeS = 0x4E,
++             I32GeU = 0x4F, I64GeU = 0x5A, F32Eq = 0x5B, F32Ne = 0x5C, F32Lt = 0x5D,
++             F64Eq = 0x61, F64Ne = 0x62, F64Lt = 0x63, I32Clz = 0x67, I32Add = 0x6A,
++             I32Sub = 0x6B, I32Mul = 0x6C, I32And = 0x71, I32Or = 0x72, I32Xor = 0x73,
++             I32Shl = 0x74, I32ShrS = 0x75, I32ShrU = 0x76, I32Rotl = 0x77, I32Rotr = 0x78,
++             I64Add = 0x7C, I64Sub = 0x7D, I64Mul = 0x7E, I64Or = 0x84, I64Shl = 0x86,
++             I64ShrU = 0x88, F32Abs = 0x8B, F32Neg = 0x8C, F32Sqrt = 0x91, F32Add = 0x92,
++             F32Sub = 0x93, F32Mul = 0x94, F32Div = 0x95, F64Abs = 0x99, F64Neg = 0x9A,
++             F64Sqrt = 0x9F, F64Add = 0xA0, F64Sub = 0xA1, F64Mul = 0xA2, F64Div = 0xA3,
++             I32WrapI64 = 0xA7, I64ExtendI32S = 0xAC, I64ExtendI32U = 0xAD,
++             F32ConvertI32S = 0xB2, F32ConvertI32U = 0xB3, F32DemoteF64 = 0xB6,
++             F64ConvertI32S = 0xB7, F64ConvertI32U = 0xB8, F64PromoteF32 = 0xBB,
++             I32Extend8S = 0xC0, I32Extend16S = 0xC1, Prefix = 0xFC;
++constexpr u8 BlockVoid = 0x40;
++} // namespace Op
++
++struct Bytes {
++    std::vector<u8> d;
++    void byte(u8 v) {
++        d.push_back(v);
++    }
++    void uleb(u64 v) {
++        do {
++            u8 b = v & 0x7F;
++            v >>= 7;
++            if (v)
++                b |= 0x80;
++            d.push_back(b);
++        } while (v);
++    }
++    void sleb(s64 v) {
++        bool more = true;
++        while (more) {
++            u8 b = v & 0x7F;
++            v >>= 7;
++            if ((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40)))
++                more = false;
++            else
++                b |= 0x80;
++            d.push_back(b);
++        }
++    }
++    void name(const char* s) {
++        const size_t n = std::strlen(s);
++        uleb(n);
++        d.insert(d.end(), s, s + n);
++    }
++    void append(const Bytes& o) {
++        d.insert(d.end(), o.d.begin(), o.d.end());
++    }
++    void section(u8 id, const Bytes& body) {
++        byte(id);
++        uleb(body.d.size());
++        append(body);
++    }
++};
++
++// Imported function indices (the compiled function is index 6)
++enum ImportFn : u32 { R8 = 0, R16, R32, W8, W16, W32 };
++
++// Local layout. Locals 0..: param, then the i32/i64/f32/f64 groups.
++constexpr u32 L_STATE = 0;
++constexpr u32 L_R0 = 1;     // r0..r15 = 1..16
++constexpr u32 L_NZCV = 17;  // packed flags (bits 31-28)
++constexpr u32 L_FA = 18;    // symbolic flags: operand a
++constexpr u32 L_FB = 19;    // operand b
++constexpr u32 L_FR = 20;    // result
++constexpr u32 L_FC = 21;    // logical ops: shifter carry (0/1)
++constexpr u32 L_PP = 22;    // page_pointers
++constexpr u32 L_ADDR = 23;  // memory access address
++constexpr u32 L_VAL = 24;   // memory store value
++constexpr u32 L_PAGE = 25;  // page pointer
++constexpr u32 L_SH = 26;    // register shift amount
++constexpr u32 L_OPV = 27;   // shifter value
++constexpr u32 L_OPC = 28;   // shifter carry
++constexpr u32 L_T0 = 29;    // temps T0..T7 = 29..36
++constexpr u32 L_TICKS = 37; // ticks of the self-loop iterations already run
++constexpr u32 NUM_I32 = 37; // locals 1..37
++constexpr u32 L_I64_0 = 38; // i64 temps 38..39
++constexpr u32 NUM_I64 = 2;
++constexpr u32 L_F32_0 = 40; // f32 temps 40..42
++constexpr u32 NUM_F32 = 3;
++constexpr u32 L_F64_0 = 43; // f64 temps 43..45
++constexpr u32 NUM_F64 = 3;
++
++constexpr u32 OFF_REGS = offsetof(InterpreterState, regs);
++constexpr u32 OFF_PP = offsetof(InterpreterState, page_pointers);
++constexpr u32 OFF_NZCV = offsetof(InterpreterState, lazy_flags) + offsetof(LazyFlags, nzcv);
++constexpr u32 OFF_VFP = offsetof(InterpreterState, vfp_regs);
++constexpr u32 OFF_FPSCR = offsetof(InterpreterState, fpscr);
++constexpr u32 OFF_UPRW = offsetof(InterpreterState, cp15_thread_uprw);
++constexpr u32 OFF_URO = offsetof(InterpreterState, cp15_thread_uro);
++constexpr u32 OFF_THUMB = offsetof(InterpreterState, thumb_mode);
++constexpr u32 OFF_BUDGET = offsetof(InterpreterState, jit_budget);
++
++enum class FlagKind { Packed, Sub, Add, Logic };
++
++// ---------------------------------------------------------------------------
++// Supported-instruction check
++// ---------------------------------------------------------------------------
++
++bool IsLogicalS(Opcode op) {
++    switch (op) {
++    case Opcode::AndS:
++    case Opcode::EorS:
++    case Opcode::OrrS:
++    case Opcode::MovS:
++    case Opcode::BicS:
++    case Opcode::MvnS:
++    case Opcode::Tst:
++    case Opcode::Teq:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// Diagnostic (?jitoff=mask): keep instruction groups interpreted
++int Group(const DecodedInst& in) {
++    const Opcode o = in.opcode;
++    int g = 0;
++    if (o >= Opcode::VmovArmToS && o <= Opcode::VstmD)
++        g |= 1;
++    if (o == Opcode::Ldm || o == Opcode::Stm)
++        g |= 2;
++    if (o >= Opcode::FusedSubsBcc && o <= Opcode::FusedAddCmpBcc)
++        g |= 4;
++    if (in.cond < 0xE && !(o >= Opcode::FusedSubsBcc && o <= Opcode::FusedAddCmpBcc))
++        g |= 8;
++    if ((o >= Opcode::AndS && o <= Opcode::MvnS) || (o >= Opcode::Tst && o <= Opcode::Cmn))
++        g |= 16;
++    if ((o >= Opcode::Ldr && o <= Opcode::StrH) || o == Opcode::Ldrd || o == Opcode::Strd ||
++        o == Opcode::LdrLit)
++        g |= 32;
++    if (o >= Opcode::Mul && o <= Opcode::SmlalS)
++        g |= 64;
++    if (o >= Opcode::LdrImm && o <= Opcode::StrHImm)
++        g |= 128;
++    if (o == Opcode::B || o == Opcode::Bl || o == Opcode::Bx || o == Opcode::Blx ||
++        o == Opcode::BlxImm)
++        g |= 256;
++    if (o == Opcode::PcSetup)
++        g |= 512;
++    if (o >= Opcode::Clz && o <= Opcode::Usada8 || o == Opcode::Mrc)
++        g |= 1024;
++    return g;
++}
++
++bool Supported(const DecodedInst& in) {
++    if (g_off_mask & Group(in))
++        return false;
++    switch (in.opcode) {
++    case Opcode::Nop:
++    case Opcode::EndBlock:
++    case Opcode::PcSetup:
++    case Opcode::And:
++    case Opcode::Eor:
++    case Opcode::Sub:
++    case Opcode::Rsb:
++    case Opcode::Add:
++    case Opcode::Adc:
++    case Opcode::Sbc:
++    case Opcode::Rsc:
++    case Opcode::Orr:
++    case Opcode::Mov:
++    case Opcode::Bic:
++    case Opcode::Mvn:
++    case Opcode::Cmp:
++    case Opcode::Cmn:
++    case Opcode::SubS:
++    case Opcode::RsbS:
++    case Opcode::AddS:
++    case Opcode::AdcS:
++    case Opcode::SbcS:
++    case Opcode::RscS:
++    case Opcode::B:
++    case Opcode::Bl:
++    case Opcode::Bx:
++    case Opcode::Blx:
++    case Opcode::BlxImm:
++    case Opcode::LdrImm:
++    case Opcode::StrImm:
++    case Opcode::LdrBImm:
++    case Opcode::StrBImm:
++    case Opcode::LdrHImm:
++    case Opcode::StrHImm:
++    case Opcode::Ldr:
++    case Opcode::Str:
++    case Opcode::StrB:
++    case Opcode::StrH:
++    case Opcode::LdrLit:
++    case Opcode::Ldm:
++    case Opcode::Stm:
++    case Opcode::FusedSubsBcc:
++    case Opcode::FusedSubsRegBcc:
++    case Opcode::FusedCmpBcc:
++    case Opcode::FusedCmpRegBcc:
++    case Opcode::FusedTstBcc:
++    case Opcode::FusedTstRegBcc:
++    case Opcode::FusedTeqBcc:
++    case Opcode::FusedTeqRegBcc:
++    case Opcode::FusedAddCmpBcc:
++    case Opcode::VmovArmToS:
++    case Opcode::VmovArmToD:
++    case Opcode::Vmsr:
++    case Opcode::VaddS:
++    case Opcode::VsubS:
++    case Opcode::VmulS:
++    case Opcode::VdivS:
++    case Opcode::VmlaS:
++    case Opcode::VmlsS:
++    case Opcode::VnmlaS:
++    case Opcode::VnmlsS:
++    case Opcode::VnmulS:
++    case Opcode::VabsS:
++    case Opcode::VnegS:
++    case Opcode::VsqrtS:
++    case Opcode::VmovS:
++    case Opcode::VmovImmS:
++    case Opcode::VaddD:
++    case Opcode::VsubD:
++    case Opcode::VmulD:
++    case Opcode::VdivD:
++    case Opcode::VmlaD:
++    case Opcode::VmlsD:
++    case Opcode::VnmlaD:
++    case Opcode::VnmlsD:
++    case Opcode::VnmulD:
++    case Opcode::VabsD:
++    case Opcode::VnegD:
++    case Opcode::VsqrtD:
++    case Opcode::VmovD:
++    case Opcode::VmovImmD:
++    case Opcode::VcmpS:
++    case Opcode::VcmpD:
++    case Opcode::VcmpzS:
++    case Opcode::VcmpzD:
++    case Opcode::VcvtSToInt:
++    case Opcode::VcvtIntToS:
++    case Opcode::VcvtDToS:
++    case Opcode::VcvtSToD:
++    case Opcode::VcvtDToInt:
++    case Opcode::VcvtIntToD:
++    case Opcode::VstrS:
++    case Opcode::VstrD:
++    case Opcode::VstmS:
++    case Opcode::VstmD:
++        return true;
++
++    // Logical S ops: register-specified shifts with carry-out are not generated
++    case Opcode::AndS:
++    case Opcode::EorS:
++    case Opcode::OrrS:
++    case Opcode::MovS:
++    case Opcode::BicS:
++    case Opcode::MvnS:
++    case Opcode::Tst:
++    case Opcode::Teq:
++        return in.dp.rm == 0xFF || in.dp.rs == 0xFF;
++
++    // Writes to r15 from these would not be branches: keep them interpreted
++    case Opcode::LdrB:
++    case Opcode::LdrH:
++    case Opcode::LdrSB:
++    case Opcode::LdrSH:
++    case Opcode::Clz:
++    case Opcode::Sxtb:
++    case Opcode::Sxth:
++    case Opcode::Uxtb:
++    case Opcode::Uxth:
++    case Opcode::Rev:
++    case Opcode::Rev16:
++    case Opcode::Revsh:
++    case Opcode::Movt:
++    case Opcode::Bfc:
++    case Opcode::Bfi:
++    case Opcode::Sbfx:
++    case Opcode::Ubfx:
++    case Opcode::Uxtab:
++    case Opcode::Uxtah:
++    case Opcode::Sxtab:
++    case Opcode::Sxtah:
++    case Opcode::Pkhbt:
++    case Opcode::Pkhtb:
++    case Opcode::Mrc:
++    case Opcode::Mul:
++    case Opcode::MulS:
++    case Opcode::Mla:
++    case Opcode::MlaS:
++        return in.rd != 15;
++    case Opcode::Umull:
++    case Opcode::UmullS:
++    case Opcode::Umlal:
++    case Opcode::UmlalS:
++    case Opcode::Smull:
++    case Opcode::SmullS:
++    case Opcode::Smlal:
++    case Opcode::SmlalS:
++        return in.rd != 15 && in.mul.rdhi != 15;
++    case Opcode::Ldrd:
++    case Opcode::Strd:
++        return in.rd != 15 && in.ls.rt2 != 15;
++    case Opcode::VmovSToArm:
++        return in.vfp.rt != 15;
++    case Opcode::VmovDToArm:
++        return in.vfp.rt != 15 && in.vfp.rt2 != 15;
++    case Opcode::Vmrs: // rt == 15 moves FPSCR flags to NZCV: supported
++        return true;
++    case Opcode::VldrS:
++    case Opcode::VldrD:
++    case Opcode::VldmS:
++    case Opcode::VldmD:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Block compiler
++// ---------------------------------------------------------------------------
++
++class Compiler {
++public:
++    explicit Compiler(bool journal) : journal_(journal) {}
++
++    bool CompileBlock(const BasicBlock& block, Bytes& module);
++
++private:
++    // --- raw emission ---
++    void op(u8 o) {
++        c_.byte(o);
++    }
++    void i32c(u32 v) {
++        c_.byte(Op::I32Const);
++        c_.sleb(static_cast<s32>(v));
++    }
++    void i64c(s64 v) {
++        c_.byte(Op::I64Const);
++        c_.sleb(v);
++    }
++    void get(u32 l) {
++        c_.byte(Op::LocalGet);
++        c_.uleb(l);
++    }
++    void set(u32 l) {
++        c_.byte(Op::LocalSet);
++        c_.uleb(l);
++    }
++    void tee(u32 l) {
++        c_.byte(Op::LocalTee);
++        c_.uleb(l);
++    }
++    void mem(u8 o, u32 align, u32 offset) {
++        c_.byte(o);
++        c_.uleb(align);
++        c_.uleb(offset);
++    }
++    void call(u32 f) {
++        c_.byte(Op::Call);
++        c_.uleb(f);
++    }
++    void prefix(u32 sub) {
++        c_.byte(Op::Prefix);
++        c_.uleb(sub);
++    }
++
++    // --- guest registers (locals) with entry-load/exit-store tracking ---
++    void getR(u32 r) {
++        if (!(defined_ & (1u << r)))
++            need_load_ |= 1u << r;
++        get(L_R0 + r);
++    }
++    // value must be on the stack
++    void setR(u32 r) {
++        set(L_R0 + r);
++        written_ |= 1u << r;
++        if (depth_ == 0)
++            defined_ |= 1u << r;
++        else if (!(defined_ & (1u << r)))
++            need_load_ |= 1u << r; // conditional write: the old value must be live
++    }
++
++    // --- flags ---
++    void getNZCV() {
++        if (!nzcv_defined_)
++            nzcv_need_load_ = true;
++        get(L_NZCV);
++    }
++    void setNZCV() {
++        set(L_NZCV);
++        if (depth_ == 0)
++            nzcv_defined_ = true;
++        else if (!nzcv_defined_)
++            nzcv_need_load_ = true;
++    }
++    void PushPacked();
++    void Materialize();
++    void PushC();
++    void PushCond(u8 cond);
++    // Flags computed into FA/FB/FR (Sub/Add) or FR/FC (Logic): record them
++    void CommitFlags(FlagKind kind);
++
++    // --- conditional execution ---
++    void BeginCond(const DecodedInst& in, bool writes_flags);
++    void EndCond(const DecodedInst& in);
++
++    // --- operands ---
++    void PushShiftImmNoCarry(u32 rm, ShiftType type, u32 amount);
++    void PushOp2Fast(const DecodedInst& in);
++    void Op2Carry(const DecodedInst& in); // -> L_OPV, L_OPC
++
++    // --- memory ---
++    void PageLookup(u32 addr_local); // pushes page pointer, also in L_PAGE
++    void PushRead(u32 size, u32 addr_local);
++    void Write(u32 size, u32 addr_local, u32 val_local);
++
++    // --- exits ---
++    void ExitStores();
++    void ExitConst(u32 pc, u32 ticks, int thumb);
++    void ExitDynamic(u32 value_local, u32 ticks); // value bit 0 = thumb
++
++    bool EmitInst(const DecodedInst& in);
++    void EmitLoadStoreGeneric(const DecodedInst& in);
++    void EmitVfp(const DecodedInst& in);
++
++    // VFP register access (state memory)
++    void PushS(u32 idx) {
++        get(L_STATE);
++        mem(Op::F32Load, 2, OFF_VFP + idx * 4);
++    }
++    void PushD(u32 idx) {
++        get(L_STATE);
++        mem(Op::F64Load, 3, OFF_VFP + idx * 8);
++    }
++
++    bool journal_;
++    Bytes c_;
++    u32 depth_ = 0;
++    u32 defined_ = 0, need_load_ = 0, written_ = 0;
++    bool nzcv_defined_ = false, nzcv_need_load_ = false, flags_written_ = false;
++    FlagKind kind_ = FlagKind::Packed;
++
++    u32 start_pc_ = 0; // guest PC of the block's first instruction (self-loop target)
++    u32 pc_ = 0;    // guest PC of the instruction being compiled
++    u32 ticks_ = 0; // ticks of the instructions before it
++};
++
++void Compiler::PushPacked() {
++    switch (kind_) {
++    case FlagKind::Packed:
++        getNZCV();
++        break;
++    case FlagKind::Sub:
++        get(L_FR), i32c(0x80000000u), op(Op::I32And);
++        get(L_FR), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++        get(L_FA), get(L_FB), op(Op::I32GeU), i32c(29), op(Op::I32Shl), op(Op::I32Or);
++        get(L_FA), get(L_FB), op(Op::I32Xor), get(L_FA), get(L_FR), op(Op::I32Xor);
++        op(Op::I32And), i32c(31), op(Op::I32ShrU), i32c(28), op(Op::I32Shl), op(Op::I32Or);
++        break;
++    case FlagKind::Add:
++        get(L_FR), i32c(0x80000000u), op(Op::I32And);
++        get(L_FR), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++        get(L_FR), get(L_FA), op(Op::I32LtU), i32c(29), op(Op::I32Shl), op(Op::I32Or);
++        get(L_FA), get(L_FR), op(Op::I32Xor), get(L_FB), get(L_FR), op(Op::I32Xor);
++        op(Op::I32And), i32c(31), op(Op::I32ShrU), i32c(28), op(Op::I32Shl), op(Op::I32Or);
++        break;
++    case FlagKind::Logic:
++        get(L_FR), i32c(0x80000000u), op(Op::I32And);
++        get(L_FR), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++        get(L_FC), i32c(29), op(Op::I32Shl), op(Op::I32Or);
++        getNZCV(), i32c(0x10000000u), op(Op::I32And), op(Op::I32Or);
++        break;
++    }
++}
++
++void Compiler::Materialize() {
++    if (kind_ == FlagKind::Packed)
++        return;
++    PushPacked();
++    setNZCV();
++    kind_ = FlagKind::Packed;
++}
++
++void Compiler::PushC() {
++    switch (kind_) {
++    case FlagKind::Packed:
++        getNZCV(), i32c(29), op(Op::I32ShrU), i32c(1), op(Op::I32And);
++        break;
++    case FlagKind::Sub:
++        get(L_FA), get(L_FB), op(Op::I32GeU);
++        break;
++    case FlagKind::Add:
++        get(L_FR), get(L_FA), op(Op::I32LtU);
++        break;
++    case FlagKind::Logic:
++        get(L_FC);
++        break;
++    }
++}
++
++void Compiler::CommitFlags(FlagKind kind) {
++    flags_written_ = true;
++    if (depth_ == 0) {
++        kind_ = kind;
++        return;
++    }
++    // Inside a conditional body: BeginCond made the flags Packed, so build the
++    // packed word now and stay Packed on both paths.
++    kind_ = kind;
++    PushPacked();
++    setNZCV();
++    kind_ = FlagKind::Packed;
++}
++
++// Pushes a nonzero i32 if the condition passes. May materialize the flags
++// (only called at depth 0, before anything is pushed).
++void Compiler::PushCond(u8 cond) {
++    const bool needs_packed =
++        (kind_ == FlagKind::Add && cond >= 0x8) ||
++        (kind_ == FlagKind::Logic && !(cond <= 0x5)); // N,Z,C direct; V needs packed
++    if (needs_packed)
++        Materialize();
++
++    switch (kind_) {
++    case FlagKind::Sub: {
++        static constexpr u8 cmp[14] = {Op::I32Eq,  Op::I32Ne,  Op::I32GeU, Op::I32LtU, 0, 0, 0, 0,
++                                       Op::I32GtU, Op::I32LeU, Op::I32GeS, Op::I32LtS, Op::I32GtS,
++                                       Op::I32LeS};
++        if (cond == 0x4 || cond == 0x5) { // MI / PL: sign of the result
++            get(L_FR), i32c(0), op(cond == 0x4 ? Op::I32LtS : Op::I32GeS);
++        } else if (cond == 0x6 || cond == 0x7) { // VS / VC
++            get(L_FA), get(L_FB), op(Op::I32Xor), get(L_FA), get(L_FR), op(Op::I32Xor);
++            op(Op::I32And), i32c(0), op(cond == 0x6 ? Op::I32LtS : Op::I32GeS);
++        } else {
++            get(L_FA), get(L_FB), op(cmp[cond]);
++        }
++        return;
++    }
++    case FlagKind::Add:
++        switch (cond) {
++        case 0x0:
++            get(L_FR), op(Op::I32Eqz);
++            return;
++        case 0x1:
++            get(L_FR), i32c(0), op(Op::I32Ne);
++            return;
++        case 0x2:
++            get(L_FR), get(L_FA), op(Op::I32LtU);
++            return;
++        case 0x3:
++            get(L_FR), get(L_FA), op(Op::I32GeU);
++            return;
++        case 0x4:
++            get(L_FR), i32c(0), op(Op::I32LtS);
++            return;
++        case 0x5:
++            get(L_FR), i32c(0), op(Op::I32GeS);
++            return;
++        default: // 0x6 / 0x7
++            get(L_FA), get(L_FR), op(Op::I32Xor), get(L_FB), get(L_FR), op(Op::I32Xor);
++            op(Op::I32And), i32c(0), op(cond == 0x6 ? Op::I32LtS : Op::I32GeS);
++            return;
++        }
++    case FlagKind::Logic:
++        switch (cond) {
++        case 0x0:
++            get(L_FR), op(Op::I32Eqz);
++            return;
++        case 0x1:
++            get(L_FR), i32c(0), op(Op::I32Ne);
++            return;
++        case 0x2:
++            get(L_FC);
++            return;
++        case 0x3:
++            get(L_FC), op(Op::I32Eqz);
++            return;
++        case 0x4:
++            get(L_FR), i32c(0), op(Op::I32LtS);
++            return;
++        default: // 0x5
++            get(L_FR), i32c(0), op(Op::I32GeS);
++            return;
++        }
++    case FlagKind::Packed:
++        switch (cond) {
++        case 0x0:
++        case 0x1:
++            getNZCV(), i32c(0x40000000u), op(Op::I32And);
++            if (cond == 0x1)
++                op(Op::I32Eqz);
++            return;
++        case 0x2:
++        case 0x3:
++            getNZCV(), i32c(0x20000000u), op(Op::I32And);
++            if (cond == 0x3)
++                op(Op::I32Eqz);
++            return;
++        case 0x4:
++            getNZCV(), i32c(0), op(Op::I32LtS);
++            return;
++        case 0x5:
++            getNZCV(), i32c(0), op(Op::I32GeS);
++            return;
++        case 0x6:
++        case 0x7:
++            getNZCV(), i32c(0x10000000u), op(Op::I32And);
++            if (cond == 0x7)
++                op(Op::I32Eqz);
++            return;
++        case 0x8: // HI: C && !Z
++        case 0x9:
++            getNZCV(), i32c(0x60000000u), op(Op::I32And), i32c(0x20000000u);
++            op(cond == 0x8 ? Op::I32Eq : Op::I32Ne);
++            return;
++        case 0xA: // GE: N == V
++        case 0xB:
++            getNZCV(), getNZCV(), i32c(3), op(Op::I32Shl), op(Op::I32Xor), i32c(0);
++            op(cond == 0xA ? Op::I32GeS : Op::I32LtS);
++            return;
++        default: // 0xC GT: !Z && N == V, 0xD LE
++            getNZCV(), getNZCV(), i32c(3), op(Op::I32Shl), op(Op::I32Xor);
++            getNZCV(), i32c(1), op(Op::I32Shl), op(Op::I32Or), i32c(0);
++            op(cond == 0xC ? Op::I32GeS : Op::I32LtS);
++            return;
++        }
++    }
++}
++
++void Compiler::BeginCond(const DecodedInst& in, bool writes_flags) {
++    if (in.cond >= 0xE)
++        return;
++    // A conditional flag-setter packs its flags inside the body, so both paths
++    // leave the flags Packed.
++    if (writes_flags)
++        Materialize();
++    PushCond(in.cond);
++    op(Op::If), op(Op::BlockVoid);
++    depth_++;
++}
++
++void Compiler::EndCond(const DecodedInst& in) {
++    if (in.cond >= 0xE)
++        return;
++    depth_--;
++    op(Op::End);
++}
++
++void Compiler::PushShiftImmNoCarry(u32 rm, ShiftType type, u32 amount) {
++    switch (type) {
++    case ShiftType::LSL:
++        getR(rm);
++        if (amount) {
++            i32c(amount), op(Op::I32Shl);
++        }
++        break;
++    case ShiftType::LSR:
++        if (amount == 0) {
++            i32c(0); // LSR #32
++        } else {
++            getR(rm), i32c(amount), op(Op::I32ShrU);
++        }
++        break;
++    case ShiftType::ASR:
++        getR(rm), i32c(amount == 0 ? 31 : amount), op(Op::I32ShrS);
++        break;
++    case ShiftType::ROR:
++        if (amount == 0) { // RRX
++            PushC(), i32c(31), op(Op::I32Shl);
++            getR(rm), i32c(1), op(Op::I32ShrU), op(Op::I32Or);
++        } else {
++            getR(rm), i32c(amount), op(Op::I32Rotr);
++        }
++        break;
++    }
++}
++
++void Compiler::PushOp2Fast(const DecodedInst& in) {
++    if (in.dp.rm == 0xFF) {
++        i32c(in.dp.imm);
++        return;
++    }
++    if (in.dp.rs == 0xFF) {
++        PushShiftImmNoCarry(in.dp.rm, in.dp.shift_type, in.dp.shift_imm);
++        return;
++    }
++    // Register-specified amount (bottom byte); 0 leaves the value unchanged
++    getR(in.dp.rs), i32c(0xFF), op(Op::I32And), set(L_SH);
++    switch (in.dp.shift_type) {
++    case ShiftType::LSL:
++    case ShiftType::LSR:
++        getR(in.dp.rm), get(L_SH), op(in.dp.shift_type == ShiftType::LSL ? Op::I32Shl : Op::I32ShrU);
++        i32c(0), get(L_SH), i32c(32), op(Op::I32LtU), op(Op::Select);
++        break;
++    case ShiftType::ASR:
++        getR(in.dp.rm);
++        get(L_SH), i32c(31), get(L_SH), i32c(32), op(Op::I32LtU), op(Op::Select);
++        op(Op::I32ShrS);
++        break;
++    case ShiftType::ROR:
++        getR(in.dp.rm), get(L_SH), op(Op::I32Rotr);
++        break;
++    }
++}
++
++// Shifter operand with carry-out (ShiftImm semantics) -> L_OPV, L_OPC
++void Compiler::Op2Carry(const DecodedInst& in) {
++    if (in.dp.rm == 0xFF) {
++        i32c(in.dp.imm), set(L_OPV);
++        if (in.dp.flags & 1) {
++            i32c(((in.dp.imm >> 31) ^ (in.dp.flags >> 1)) & 1);
++        } else {
++            PushC();
++        }
++        set(L_OPC);
++        return;
++    }
++    const u32 rm = in.dp.rm;
++    const u32 n = in.dp.shift_imm;
++    auto bit = [&](u32 shift) { // carry = (rm >> shift) & 1
++        getR(rm), i32c(shift), op(Op::I32ShrU), i32c(1), op(Op::I32And), set(L_OPC);
++    };
++    switch (in.dp.shift_type) {
++    case ShiftType::LSL:
++        if (n == 0) {
++            getR(rm), set(L_OPV), PushC(), set(L_OPC);
++        } else {
++            bit(32 - n);
++            getR(rm), i32c(n), op(Op::I32Shl), set(L_OPV);
++        }
++        break;
++    case ShiftType::LSR:
++        if (n == 0) {
++            bit(31);
++            i32c(0), set(L_OPV);
++        } else {
++            bit(n - 1);
++            getR(rm), i32c(n), op(Op::I32ShrU), set(L_OPV);
++        }
++        break;
++    case ShiftType::ASR:
++        if (n == 0) {
++            bit(31);
++            getR(rm), i32c(31), op(Op::I32ShrS), set(L_OPV);
++        } else {
++            bit(n - 1);
++            getR(rm), i32c(n), op(Op::I32ShrS), set(L_OPV);
++        }
++        break;
++    case ShiftType::ROR:
++        if (n == 0) { // RRX: value uses the old C, so compute it before L_OPC
++            PushC(), i32c(31), op(Op::I32Shl);
++            getR(rm), i32c(1), op(Op::I32ShrU), op(Op::I32Or), set(L_OPV);
++            getR(rm), i32c(1), op(Op::I32And), set(L_OPC);
++        } else {
++            bit(n - 1);
++            getR(rm), i32c(n), op(Op::I32Rotr), set(L_OPV);
++        }
++        break;
++    }
++}
++
++void Compiler::PageLookup(u32 addr_local) {
++    get(addr_local), i32c(FASTINTERP_PAGE_BITS), op(Op::I32ShrU), i32c(2), op(Op::I32Shl);
++    get(L_PP), op(Op::I32Add);
++    mem(Op::I32Load, 2, 0);
++    tee(L_PAGE);
++}
++
++void Compiler::PushRead(u32 size, u32 addr_local) {
++    PageLookup(addr_local);
++    op(Op::If), op(I32);
++    get(L_PAGE), get(addr_local), i32c(FASTINTERP_PAGE_MASK), op(Op::I32And), op(Op::I32Add);
++    mem(size == 1 ? Op::I32Load8U : size == 2 ? Op::I32Load16U : Op::I32Load, 0, 0);
++    op(Op::Else);
++    get(addr_local), call(size == 1 ? R8 : size == 2 ? R16 : R32);
++    op(Op::End);
++}
++
++void Compiler::Write(u32 size, u32 addr_local, u32 val_local) {
++    const u32 slow = size == 1 ? W8 : size == 2 ? W16 : W32;
++    if (journal_) {
++        get(addr_local), get(val_local), call(slow);
++        return;
++    }
++    PageLookup(addr_local);
++    op(Op::If), op(Op::BlockVoid);
++    get(L_PAGE), get(addr_local), i32c(FASTINTERP_PAGE_MASK), op(Op::I32And), op(Op::I32Add);
++    get(val_local);
++    mem(size == 1 ? Op::I32Store8 : size == 2 ? Op::I32Store16 : Op::I32Store, 0, 0);
++    op(Op::Else);
++    get(addr_local), get(val_local), call(slow);
++    op(Op::End);
++}
++
++void Compiler::ExitStores() {
++    for (u32 r = 0; r < 15; r++) {
++        if (written_ & (1u << r)) {
++            get(L_STATE), getR(r), mem(Op::I32Store, 2, OFF_REGS + r * 4);
++        }
++    }
++    if (flags_written_) {
++        get(L_STATE), PushPacked(), mem(Op::I32Store, 2, OFF_NZCV);
++    }
++}
++
++void Compiler::ExitConst(u32 pc, u32 ticks, int thumb) {
++    if (pc == start_pc_ && thumb <= 0) {
++        // Branch back to the block's own start: loop inside the function while the
++        // timer budget lasts. The loop head expects packed flags, so pack them on
++        // that path only; the fall-through exit keeps the symbolic flags.
++        get(L_TICKS), i32c(ticks), op(Op::I32Add);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_BUDGET), op(Op::I32LtS);
++        op(Op::If), op(Op::BlockVoid);
++        depth_++;
++        const FlagKind saved_kind = kind_;
++        Materialize();
++        kind_ = saved_kind;
++        get(L_TICKS), i32c(ticks), op(Op::I32Add), set(L_TICKS);
++        op(Op::Br), c_.uleb(depth_); // the loop is the outermost label
++        depth_--;
++        op(Op::End);
++    }
++    ExitStores();
++    get(L_STATE), i32c(pc), mem(Op::I32Store, 2, OFF_REGS + 15 * 4);
++    if (thumb >= 0) {
++        get(L_STATE), i32c(thumb), mem(Op::I32Store8, 0, OFF_THUMB);
++    }
++    get(L_TICKS), i32c(ticks), op(Op::I32Add), op(Op::Return);
++}
++
++void Compiler::ExitDynamic(u32 value_local, u32 ticks) {
++    ExitStores();
++    get(L_STATE), get(value_local), i32c(~1u), op(Op::I32And), mem(Op::I32Store, 2, OFF_REGS + 15 * 4);
++    get(L_STATE), get(value_local), i32c(1), op(Op::I32And), mem(Op::I32Store8, 0, OFF_THUMB);
++    get(L_TICKS), i32c(ticks), op(Op::I32Add), op(Op::Return);
++}
++
++// Register/immediate-offset loads and stores with addressing modes (Ldr, LdrB,
++// LdrH, LdrSB, LdrSH, Str, StrB, StrH, Ldrd, Strd)
++void Compiler::EmitLoadStoreGeneric(const DecodedInst& in) {
++    const Opcode o = in.opcode;
++    const bool shifted_index = o == Opcode::Ldr || o == Opcode::LdrB || o == Opcode::Str ||
++                               o == Opcode::StrB;
++    const u32 T_BASE = L_T0, T_OFF = L_T0 + 1;
++    getR(in.ls.rn), set(T_BASE);
++    if (in.ls.rm != 0xFF) {
++        if (shifted_index) {
++            PushShiftImmNoCarry(in.ls.rm, in.ls.shift_type, in.ls.shift_imm);
++        } else {
++            getR(in.ls.rm);
++        }
++        if (!(in.ls.flags & 0x01)) {
++            set(T_OFF), i32c(0), get(T_OFF), op(Op::I32Sub);
++        }
++    } else {
++        i32c(static_cast<u32>(in.ls.offset));
++    }
++    set(T_OFF);
++    switch (in.ls.mode) {
++    case AddrMode::Offset:
++        get(T_BASE), get(T_OFF), op(Op::I32Add), set(L_ADDR);
++        break;
++    case AddrMode::PreIndex:
++        get(T_BASE), get(T_OFF), op(Op::I32Add), tee(L_ADDR), setR(in.ls.rn);
++        break;
++    case AddrMode::PostIndex:
++        get(T_BASE), set(L_ADDR);
++        get(T_BASE), get(T_OFF), op(Op::I32Add), setR(in.ls.rn);
++        break;
++    }
++    switch (o) {
++    case Opcode::Ldr:
++        PushRead(4, L_ADDR), setR(in.rd);
++        break;
++    case Opcode::LdrB:
++        PushRead(1, L_ADDR), setR(in.rd);
++        break;
++    case Opcode::LdrH:
++        PushRead(2, L_ADDR), setR(in.rd);
++        break;
++    case Opcode::LdrSB:
++        PushRead(1, L_ADDR), op(Op::I32Extend8S), setR(in.rd);
++        break;
++    case Opcode::LdrSH:
++        PushRead(2, L_ADDR), op(Op::I32Extend16S), setR(in.rd);
++        break;
++    case Opcode::Str:
++        getR(in.rd), set(L_VAL), Write(4, L_ADDR, L_VAL);
++        break;
++    case Opcode::StrB:
++        getR(in.rd), set(L_VAL), Write(1, L_ADDR, L_VAL);
++        break;
++    case Opcode::StrH:
++        getR(in.rd), set(L_VAL), Write(2, L_ADDR, L_VAL);
++        break;
++    case Opcode::Ldrd:
++        PushRead(4, L_ADDR), setR(in.rd);
++        get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++        PushRead(4, L_ADDR), setR(in.ls.rt2);
++        break;
++    case Opcode::Strd:
++        getR(in.rd), set(L_VAL), Write(4, L_ADDR, L_VAL);
++        get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++        getR(in.ls.rt2), set(L_VAL), Write(4, L_ADDR, L_VAL);
++        break;
++    default:
++        break;
++    }
++}
++
++void Compiler::EmitVfp(const DecodedInst& in) {
++    const u32 sd = in.vfp.sd, sn = in.vfp.sn, sm = in.vfp.sm;
++    auto storeS = [&](auto&& push_value) {
++        get(L_STATE), push_value(), mem(Op::F32Store, 2, OFF_VFP + sd * 4);
++    };
++    auto storeD = [&](auto&& push_value) {
++        get(L_STATE), push_value(), mem(Op::F64Store, 3, OFF_VFP + sd * 8);
++    };
++    auto binS = [&](u8 o) {
++        storeS([&] { PushS(sn), PushS(sm), op(o); });
++    };
++    auto binD = [&](u8 o) {
++        storeD([&] { PushD(sn), PushD(sm), op(o); });
++    };
++    // Compare flags (NaN -> 0x3, equal -> 0x6, less -> 0x8, else 0x2) into FPSCR[31:28]
++    auto cmp_flags = [&](u8 eq, u8 ne, u8 lt, auto&& push_a, auto&& push_b, u32 fa, u32 fb) {
++        push_a(), set(fa), push_b(), set(fb);
++        get(L_STATE);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_FPSCR), i32c(0x0FFFFFFFu), op(Op::I32And);
++        i32c(0x30000000u);
++        i32c(0x60000000u);
++        i32c(0x80000000u), i32c(0x20000000u), get(fa), get(fb), op(lt), op(Op::Select);
++        get(fa), get(fb), op(eq), op(Op::Select);
++        get(fa), get(fa), op(ne), get(fb), get(fb), op(ne), op(Op::I32Or), op(Op::Select);
++        op(Op::I32Or);
++        mem(Op::I32Store, 2, OFF_FPSCR);
++    };
++    const u32 F0 = L_F32_0, F1 = L_F32_0 + 1, D0 = L_F64_0, D1 = L_F64_0 + 1;
++
++    switch (in.opcode) {
++    case Opcode::VmovArmToS:
++        get(L_STATE), getR(in.vfp.rt), mem(Op::I32Store, 2, OFF_VFP + sd * 4);
++        break;
++    case Opcode::VmovSToArm:
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 4), setR(in.vfp.rt);
++        break;
++    case Opcode::VmovArmToD:
++        get(L_STATE), getR(in.vfp.rt), mem(Op::I32Store, 2, OFF_VFP + sd * 8);
++        get(L_STATE), getR(in.vfp.rt2), mem(Op::I32Store, 2, OFF_VFP + sd * 8 + 4);
++        break;
++    case Opcode::VmovDToArm:
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 8), setR(in.vfp.rt);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 8 + 4), setR(in.vfp.rt2);
++        break;
++    case Opcode::Vmrs:
++        if (in.vfp.rt == 15) {
++            get(L_STATE), mem(Op::I32Load, 2, OFF_FPSCR), i32c(0xF0000000u), op(Op::I32And);
++            setNZCV();
++            flags_written_ = true;
++            kind_ = FlagKind::Packed;
++        } else {
++            get(L_STATE), mem(Op::I32Load, 2, OFF_FPSCR), setR(in.vfp.rt);
++        }
++        break;
++    case Opcode::Vmsr:
++        get(L_STATE), getR(in.vfp.rt), mem(Op::I32Store, 2, OFF_FPSCR);
++        break;
++    case Opcode::VaddS:
++        binS(Op::F32Add);
++        break;
++    case Opcode::VsubS:
++        binS(Op::F32Sub);
++        break;
++    case Opcode::VmulS:
++        binS(Op::F32Mul);
++        break;
++    case Opcode::VdivS:
++        binS(Op::F32Div);
++        break;
++    case Opcode::VmlaS: // d + n*m
++        storeS([&] { PushS(sd), PushS(sn), PushS(sm), op(Op::F32Mul), op(Op::F32Add); });
++        break;
++    case Opcode::VmlsS: // d - n*m
++        storeS([&] { PushS(sd), PushS(sn), PushS(sm), op(Op::F32Mul), op(Op::F32Sub); });
++        break;
++    case Opcode::VnmlaS: // -d - n*m
++        storeS([&] {
++            PushS(sd), op(Op::F32Neg), PushS(sn), PushS(sm), op(Op::F32Mul), op(Op::F32Sub);
++        });
++        break;
++    case Opcode::VnmlsS: // -d + n*m
++        storeS([&] {
++            PushS(sd), op(Op::F32Neg), PushS(sn), PushS(sm), op(Op::F32Mul), op(Op::F32Add);
++        });
++        break;
++    case Opcode::VnmulS:
++        storeS([&] { PushS(sn), PushS(sm), op(Op::F32Mul), op(Op::F32Neg); });
++        break;
++    case Opcode::VabsS:
++        storeS([&] { PushS(sm), op(Op::F32Abs); });
++        break;
++    case Opcode::VnegS:
++        storeS([&] { PushS(sm), op(Op::F32Neg); });
++        break;
++    case Opcode::VsqrtS:
++        storeS([&] { PushS(sm), op(Op::F32Sqrt); });
++        break;
++    case Opcode::VmovS:
++        get(L_STATE), get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sm * 4);
++        mem(Op::I32Store, 2, OFF_VFP + sd * 4);
++        break;
++    case Opcode::VmovImmS:
++        get(L_STATE), i32c(in.vimm.lo), mem(Op::I32Store, 2, OFF_VFP + in.vimm.sd * 4);
++        break;
++    case Opcode::VaddD:
++        binD(Op::F64Add);
++        break;
++    case Opcode::VsubD:
++        binD(Op::F64Sub);
++        break;
++    case Opcode::VmulD:
++        binD(Op::F64Mul);
++        break;
++    case Opcode::VdivD:
++        binD(Op::F64Div);
++        break;
++    case Opcode::VmlaD:
++        storeD([&] { PushD(sd), PushD(sn), PushD(sm), op(Op::F64Mul), op(Op::F64Add); });
++        break;
++    case Opcode::VmlsD:
++        storeD([&] { PushD(sd), PushD(sn), PushD(sm), op(Op::F64Mul), op(Op::F64Sub); });
++        break;
++    case Opcode::VnmlaD:
++        storeD([&] {
++            PushD(sd), op(Op::F64Neg), PushD(sn), PushD(sm), op(Op::F64Mul), op(Op::F64Sub);
++        });
++        break;
++    case Opcode::VnmlsD:
++        storeD([&] {
++            PushD(sd), op(Op::F64Neg), PushD(sn), PushD(sm), op(Op::F64Mul), op(Op::F64Add);
++        });
++        break;
++    case Opcode::VnmulD:
++        storeD([&] { PushD(sn), PushD(sm), op(Op::F64Mul), op(Op::F64Neg); });
++        break;
++    case Opcode::VabsD:
++        storeD([&] { PushD(sm), op(Op::F64Abs); });
++        break;
++    case Opcode::VnegD:
++        storeD([&] { PushD(sm), op(Op::F64Neg); });
++        break;
++    case Opcode::VsqrtD:
++        storeD([&] { PushD(sm), op(Op::F64Sqrt); });
++        break;
++    case Opcode::VmovD:
++        get(L_STATE), get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sm * 8);
++        mem(Op::I32Store, 2, OFF_VFP + sd * 8);
++        get(L_STATE), get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sm * 8 + 4);
++        mem(Op::I32Store, 2, OFF_VFP + sd * 8 + 4);
++        break;
++    case Opcode::VmovImmD:
++        get(L_STATE), i32c(in.vimm.lo), mem(Op::I32Store, 2, OFF_VFP + in.vimm.sd * 8);
++        get(L_STATE), i32c(in.vimm.hi), mem(Op::I32Store, 2, OFF_VFP + in.vimm.sd * 8 + 4);
++        break;
++    case Opcode::VcmpS:
++        cmp_flags(Op::F32Eq, Op::F32Ne, Op::F32Lt, [&] { PushS(sd); }, [&] { PushS(sm); }, F0, F1);
++        break;
++    case Opcode::VcmpzS:
++        cmp_flags(Op::F32Eq, Op::F32Ne, Op::F32Lt, [&] { PushS(sd); },
++                  [&] {
++                      c_.byte(0x43); // f32.const 0
++                      c_.byte(0), c_.byte(0), c_.byte(0), c_.byte(0);
++                  },
++                  F0, F1);
++        break;
++    case Opcode::VcmpD:
++        cmp_flags(Op::F64Eq, Op::F64Ne, Op::F64Lt, [&] { PushD(sd); }, [&] { PushD(sm); }, D0, D1);
++        break;
++    case Opcode::VcmpzD:
++        cmp_flags(Op::F64Eq, Op::F64Ne, Op::F64Lt, [&] { PushD(sd); },
++                  [&] {
++                      c_.byte(0x44); // f64.const 0
++                      for (int i = 0; i < 8; i++)
++                          c_.byte(0);
++                  },
++                  D0, D1);
++        break;
++    case Opcode::VcvtSToInt: // saturating truncation, as clang emits for the casts
++        get(L_STATE), PushS(sm), prefix((in.vfp.flags & 1) ? 1 : 0);
++        mem(Op::I32Store, 2, OFF_VFP + sd * 4);
++        break;
++    case Opcode::VcvtDToInt:
++        get(L_STATE), PushD(sm), prefix((in.vfp.flags & 1) ? 3 : 2);
++        mem(Op::I32Store, 2, OFF_VFP + sd * 4);
++        break;
++    case Opcode::VcvtIntToS:
++        storeS([&] {
++            get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sm * 4);
++            op((in.vfp.flags & 1) ? Op::F32ConvertI32U : Op::F32ConvertI32S);
++        });
++        break;
++    case Opcode::VcvtIntToD:
++        storeD([&] {
++            get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sm * 4);
++            op((in.vfp.flags & 1) ? Op::F64ConvertI32U : Op::F64ConvertI32S);
++        });
++        break;
++    case Opcode::VcvtDToS:
++        storeS([&] { PushD(sm), op(Op::F32DemoteF64); });
++        break;
++    case Opcode::VcvtSToD:
++        storeD([&] { PushS(sm), op(Op::F64PromoteF32); });
++        break;
++    case Opcode::VldrS:
++        getR(in.vfp.rn), i32c(static_cast<u32>(static_cast<s32>(in.vfp.offset))), op(Op::I32Add);
++        set(L_ADDR);
++        get(L_STATE), PushRead(4, L_ADDR), mem(Op::I32Store, 2, OFF_VFP + sd * 4);
++        break;
++    case Opcode::VstrS:
++        getR(in.vfp.rn), i32c(static_cast<u32>(static_cast<s32>(in.vfp.offset))), op(Op::I32Add);
++        set(L_ADDR);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 4), set(L_VAL);
++        Write(4, L_ADDR, L_VAL);
++        break;
++    case Opcode::VldrD:
++        getR(in.vfp.rn), i32c(static_cast<u32>(static_cast<s32>(in.vfp.offset))), op(Op::I32Add);
++        set(L_ADDR);
++        get(L_STATE), PushRead(4, L_ADDR), mem(Op::I32Store, 2, OFF_VFP + sd * 8);
++        get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++        get(L_STATE), PushRead(4, L_ADDR), mem(Op::I32Store, 2, OFF_VFP + sd * 8 + 4);
++        break;
++    case Opcode::VstrD:
++        getR(in.vfp.rn), i32c(static_cast<u32>(static_cast<s32>(in.vfp.offset))), op(Op::I32Add);
++        set(L_ADDR);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 8), set(L_VAL);
++        Write(4, L_ADDR, L_VAL);
++        get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++        get(L_STATE), mem(Op::I32Load, 2, OFF_VFP + sd * 8 + 4), set(L_VAL);
++        Write(4, L_ADDR, L_VAL);
++        break;
++    case Opcode::VldmS:
++    case Opcode::VstmS:
++    case Opcode::VldmD:
++    case Opcode::VstmD: {
++        const u32 count = in.vfp.sn;
++        const bool dbl = in.opcode == Opcode::VldmD || in.opcode == Opcode::VstmD;
++        const bool load = in.opcode == Opcode::VldmS || in.opcode == Opcode::VldmD;
++        const bool writeback = in.vfp.flags & 1;
++        const bool decrement = in.vfp.flags & 2;
++        const u32 words = count * (dbl ? 2 : 1);
++        const u32 T_BASE = L_T0;
++        getR(in.vfp.rn), set(T_BASE);
++        get(T_BASE);
++        if (decrement) {
++            i32c(words * 4), op(Op::I32Sub);
++        }
++        set(L_ADDR);
++        // Register words are consecutive in vfp_regs for both S and D forms
++        const u32 first_word = dbl ? sd * 2 : sd;
++        for (u32 i = 0; i < words; i++) {
++            if (i) {
++                get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++            }
++            const u32 off = OFF_VFP + (first_word + i) * 4;
++            if (load) {
++                get(L_STATE), PushRead(4, L_ADDR), mem(Op::I32Store, 2, off);
++            } else {
++                get(L_STATE), mem(Op::I32Load, 2, off), set(L_VAL);
++                Write(4, L_ADDR, L_VAL);
++            }
++        }
++        if (writeback) {
++            get(T_BASE), i32c(words * 4), op(decrement ? Op::I32Sub : Op::I32Add);
++            setR(in.vfp.rn);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++bool Compiler::EmitInst(const DecodedInst& in) {
++    const u32 next_pc = pc_ + in.inst_size;
++    const u32 t_after = ticks_ + in.ticks;
++    const Opcode o = in.opcode;
++    const u32 T0 = L_T0, T1 = L_T0 + 1, T2 = L_T0 + 2;
++
++    // ALU result already in reg rd: rd == 15 branches (bit 0 selects Thumb)
++    auto alu_exit = [&] {
++        if (in.rd == 15) {
++            getR(15), set(T2);
++            ExitDynamic(T2, t_after);
++        }
++    };
++    // Two-operand ALU (non-S): op1 = rn, op2 = shifter
++    auto alu = [&](auto&& body) {
++        BeginCond(in, false);
++        body();
++        setR(in.rd);
++        alu_exit();
++        EndCond(in);
++    };
++    auto fused_branch = [&](u8 branch_cond) {
++        if (branch_cond >= 0xE) {
++            ExitConst(in.fused.branch_target, t_after, -1);
++            return;
++        }
++        PushCond(branch_cond);
++        op(Op::If), op(Op::BlockVoid);
++        depth_++;
++        ExitConst(in.fused.branch_target, t_after, -1);
++        depth_--;
++        op(Op::End);
++    };
++
++    switch (o) {
++    case Opcode::Nop:
++        break;
++    case Opcode::PcSetup:
++        i32c(in.imm32), setR(15);
++        return true; // no PC advance, no ticks
++    case Opcode::EndBlock:
++        ExitConst(pc_, ticks_, -1);
++        return true;
++
++    // ---------------- ALU, no flags ----------------
++    case Opcode::And:
++    case Opcode::Eor:
++    case Opcode::Sub:
++    case Opcode::Add:
++    case Opcode::Orr:
++    case Opcode::Bic: {
++        static constexpr u8 ops[] = {Op::I32And, Op::I32Xor, Op::I32Sub, Op::I32Add, Op::I32Or,
++                                     Op::I32And};
++        const u8 bop = o == Opcode::And   ? ops[0]
++                       : o == Opcode::Eor ? ops[1]
++                       : o == Opcode::Sub ? ops[2]
++                       : o == Opcode::Add ? ops[3]
++                       : o == Opcode::Orr ? ops[4]
++                                          : ops[5];
++        alu([&] {
++            getR(in.dp.rn);
++            PushOp2Fast(in);
++            if (o == Opcode::Bic) {
++                i32c(~0u), op(Op::I32Xor);
++            }
++            op(bop);
++        });
++        break;
++    }
++    case Opcode::Rsb:
++        alu([&] {
++            PushOp2Fast(in), set(T0);
++            get(T0), getR(in.dp.rn), op(Op::I32Sub);
++        });
++        break;
++    case Opcode::Mov:
++        alu([&] { PushOp2Fast(in); });
++        break;
++    case Opcode::Mvn:
++        alu([&] { PushOp2Fast(in), i32c(~0u), op(Op::I32Xor); });
++        break;
++    case Opcode::Adc:
++    case Opcode::Sbc:
++    case Opcode::Rsc:
++        alu([&] {
++            PushOp2Fast(in), set(T0);
++            PushC(), set(T1);
++            if (o == Opcode::Adc) { // rn + op2 + c
++                getR(in.dp.rn), get(T0), op(Op::I32Add), get(T1), op(Op::I32Add);
++            } else if (o == Opcode::Sbc) { // rn - op2 - (1 - c)
++                getR(in.dp.rn), get(T0), op(Op::I32Sub), i32c(1), get(T1), op(Op::I32Sub);
++                op(Op::I32Sub);
++            } else { // op2 - rn - (1 - c)
++                get(T0), getR(in.dp.rn), op(Op::I32Sub), i32c(1), get(T1), op(Op::I32Sub);
++                op(Op::I32Sub);
++            }
++        });
++        break;
++
++    // ---------------- ALU, flags (arithmetic) ----------------
++    case Opcode::SubS:
++    case Opcode::RsbS:
++    case Opcode::AddS:
++    case Opcode::Cmp:
++    case Opcode::Cmn: {
++        BeginCond(in, true);
++        getR(in.dp.rn), set(T0);
++        PushOp2Fast(in), set(T1); // may read the old C (RRX): before FA/FB change
++        const bool rsb = o == Opcode::RsbS;
++        const bool add = o == Opcode::AddS || o == Opcode::Cmn;
++        get(rsb ? T1 : T0), set(L_FA);
++        get(rsb ? T0 : T1), set(L_FB);
++        get(L_FA), get(L_FB), op(add ? Op::I32Add : Op::I32Sub), set(L_FR);
++        CommitFlags(add ? FlagKind::Add : FlagKind::Sub);
++        if (o != Opcode::Cmp && o != Opcode::Cmn) {
++            get(L_FR), setR(in.rd);
++            alu_exit();
++        }
++        EndCond(in);
++        break;
++    }
++    case Opcode::AdcS:
++    case Opcode::SbcS:
++    case Opcode::RscS: {
++        BeginCond(in, true);
++        getR(in.dp.rn), set(T0);
++        PushOp2Fast(in), set(T1);
++        PushC(), set(T2);
++        // a/b are the subtraction operands (Rsc reverses them); result in FR
++        const u32 a = o == Opcode::RscS ? T1 : T0;
++        const u32 b = o == Opcode::RscS ? T0 : T1;
++        const u32 I0 = L_I64_0;
++        if (o == Opcode::AdcS) {
++            get(T0), get(T1), op(Op::I32Add), get(T2), op(Op::I32Add), set(L_FR);
++            // C = (u64)a + b + c > 0xFFFFFFFF
++            get(T0), op(Op::I64ExtendI32U), get(T1), op(Op::I64ExtendI32U), op(Op::I64Add);
++            get(T2), op(Op::I64ExtendI32U), op(Op::I64Add), i64c(32), op(Op::I64ShrU);
++            op(Op::I32WrapI64), set(T2);
++            // V = ((a ^ r) & (b ^ r)) >> 31
++            get(L_FR), i32c(0x80000000u), op(Op::I32And);
++            get(L_FR), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++            get(T2), i32c(29), op(Op::I32Shl), op(Op::I32Or);
++            get(T0), get(L_FR), op(Op::I32Xor), get(T1), get(L_FR), op(Op::I32Xor), op(Op::I32And);
++            i32c(31), op(Op::I32ShrU), i32c(28), op(Op::I32Shl), op(Op::I32Or);
++        } else {
++            // r = a - b - (1 - c); C = (u64)a >= (u64)b + (1 - c)
++            get(a), get(b), op(Op::I32Sub), i32c(1), get(T2), op(Op::I32Sub), op(Op::I32Sub);
++            set(L_FR);
++            get(a), op(Op::I64ExtendI32U), set(I0);
++            get(I0);
++            get(b), op(Op::I64ExtendI32U), i32c(1), get(T2), op(Op::I32Sub), op(Op::I64ExtendI32U);
++            op(Op::I64Add), op(Op::I64GeU), set(T2);
++            get(L_FR), i32c(0x80000000u), op(Op::I32And);
++            get(L_FR), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++            get(T2), i32c(29), op(Op::I32Shl), op(Op::I32Or);
++            get(a), get(b), op(Op::I32Xor), get(a), get(L_FR), op(Op::I32Xor), op(Op::I32And);
++            i32c(31), op(Op::I32ShrU), i32c(28), op(Op::I32Shl), op(Op::I32Or);
++        }
++        setNZCV();
++        flags_written_ = true;
++        kind_ = FlagKind::Packed;
++        get(L_FR), setR(in.rd);
++        alu_exit();
++        EndCond(in);
++        break;
++    }
++
++    // ---------------- ALU, flags (logical) ----------------
++    case Opcode::AndS:
++    case Opcode::EorS:
++    case Opcode::OrrS:
++    case Opcode::MovS:
++    case Opcode::BicS:
++    case Opcode::MvnS:
++    case Opcode::Tst:
++    case Opcode::Teq: {
++        Materialize(); // V comes from the previous flags
++        BeginCond(in, true);
++        Op2Carry(in);
++        switch (o) {
++        case Opcode::AndS:
++        case Opcode::Tst:
++            getR(in.dp.rn), get(L_OPV), op(Op::I32And);
++            break;
++        case Opcode::EorS:
++        case Opcode::Teq:
++            getR(in.dp.rn), get(L_OPV), op(Op::I32Xor);
++            break;
++        case Opcode::OrrS:
++            getR(in.dp.rn), get(L_OPV), op(Op::I32Or);
++            break;
++        case Opcode::BicS:
++            getR(in.dp.rn), get(L_OPV), i32c(~0u), op(Op::I32Xor), op(Op::I32And);
++            break;
++        case Opcode::MovS:
++            get(L_OPV);
++            break;
++        default: // MvnS
++            get(L_OPV), i32c(~0u), op(Op::I32Xor);
++            break;
++        }
++        set(L_FR);
++        get(L_OPC), set(L_FC);
++        CommitFlags(FlagKind::Logic);
++        if (o != Opcode::Tst && o != Opcode::Teq) {
++            get(L_FR), setR(in.rd);
++            alu_exit();
++        }
++        EndCond(in);
++        break;
++    }
++
++    // ---------------- Multiply ----------------
++    case Opcode::Mul:
++    case Opcode::Mla:
++        BeginCond(in, false);
++        getR(in.mul.rm), getR(in.mul.rs), op(Op::I32Mul);
++        if (o == Opcode::Mla) {
++            getR(in.mul.rn), op(Op::I32Add);
++        }
++        setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::MulS:
++    case Opcode::MlaS:
++        BeginCond(in, true);
++        Materialize();
++        getR(in.mul.rm), getR(in.mul.rs), op(Op::I32Mul);
++        if (o == Opcode::MlaS) {
++            getR(in.mul.rn), op(Op::I32Add);
++        }
++        tee(T0), setR(in.rd);
++        getNZCV(), i32c(0x30000000u), op(Op::I32And);
++        get(T0), i32c(0x80000000u), op(Op::I32And), op(Op::I32Or);
++        get(T0), op(Op::I32Eqz), i32c(30), op(Op::I32Shl), op(Op::I32Or);
++        setNZCV();
++        flags_written_ = true;
++        EndCond(in);
++        break;
++    case Opcode::Umull:
++    case Opcode::UmullS:
++    case Opcode::Smull:
++    case Opcode::SmullS:
++    case Opcode::Umlal:
++    case Opcode::UmlalS:
++    case Opcode::Smlal:
++    case Opcode::SmlalS: {
++        const bool s = o == Opcode::UmullS || o == Opcode::SmullS || o == Opcode::UmlalS ||
++                       o == Opcode::SmlalS;
++        const bool sgn = o == Opcode::Smull || o == Opcode::SmullS || o == Opcode::Smlal ||
++                         o == Opcode::SmlalS;
++        const bool acc = o == Opcode::Umlal || o == Opcode::UmlalS || o == Opcode::Smlal ||
++                         o == Opcode::SmlalS;
++        const u32 I0 = L_I64_0;
++        BeginCond(in, s);
++        if (s)
++            Materialize();
++        const u8 ext = sgn ? Op::I64ExtendI32S : Op::I64ExtendI32U;
++        getR(in.mul.rm), op(ext), getR(in.mul.rs), op(ext), op(Op::I64Mul);
++        if (acc) {
++            getR(in.mul.rdhi), op(Op::I64ExtendI32U), i64c(32), op(Op::I64Shl);
++            getR(in.rd), op(Op::I64ExtendI32U), op(Op::I64Or), op(Op::I64Add);
++        }
++        set(I0);
++        get(I0), op(Op::I32WrapI64), tee(T0), setR(in.rd);
++        get(I0), i64c(32), op(Op::I64ShrU), op(Op::I32WrapI64), tee(T1), setR(in.mul.rdhi);
++        if (s) {
++            getNZCV(), i32c(0x30000000u), op(Op::I32And);
++            get(T1), i32c(0x80000000u), op(Op::I32And), op(Op::I32Or);
++            get(T0), get(T1), op(Op::I32Or), op(Op::I32Eqz), i32c(30), op(Op::I32Shl);
++            op(Op::I32Or);
++            setNZCV();
++            flags_written_ = true;
++        }
++        EndCond(in);
++        break;
++    }
++
++    // ---------------- Loads / stores ----------------
++    case Opcode::LdrImm:
++    case Opcode::LdrBImm:
++    case Opcode::LdrHImm:
++        BeginCond(in, false);
++        getR(in.ls.rn), i32c(static_cast<u32>(in.ls.offset)), op(Op::I32Add), set(L_ADDR);
++        PushRead(o == Opcode::LdrImm ? 4 : o == Opcode::LdrBImm ? 1 : 2, L_ADDR);
++        setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::StrImm:
++    case Opcode::StrBImm:
++    case Opcode::StrHImm:
++        BeginCond(in, false);
++        getR(in.ls.rn), i32c(static_cast<u32>(in.ls.offset)), op(Op::I32Add), set(L_ADDR);
++        getR(in.rd), set(L_VAL);
++        Write(o == Opcode::StrImm ? 4 : o == Opcode::StrBImm ? 1 : 2, L_ADDR, L_VAL);
++        EndCond(in);
++        break;
++    case Opcode::Ldr:
++    case Opcode::LdrB:
++    case Opcode::LdrH:
++    case Opcode::LdrSB:
++    case Opcode::LdrSH:
++    case Opcode::Str:
++    case Opcode::StrB:
++    case Opcode::StrH:
++    case Opcode::Ldrd:
++    case Opcode::Strd:
++        BeginCond(in, false);
++        EmitLoadStoreGeneric(in);
++        if (o == Opcode::Ldr && in.rd == 15) {
++            getR(15), set(T2);
++            ExitDynamic(T2, t_after);
++        }
++        EndCond(in);
++        break;
++    case Opcode::LdrLit:
++        BeginCond(in, false);
++        i32c(static_cast<u32>(in.ls.offset)), set(L_ADDR);
++        PushRead(4, L_ADDR), setR(in.rd);
++        if (in.rd == 15) {
++            getR(15), set(T2);
++            ExitDynamic(T2, t_after);
++        }
++        EndCond(in);
++        break;
++    case Opcode::Ldm:
++    case Opcode::Stm: {
++        BeginCond(in, false);
++        const bool load = o == Opcode::Ldm;
++        getR(in.lsm.rn), set(T0);
++        get(T0), i32c(static_cast<u32>(static_cast<s32>(in.lsm.base_off))), op(Op::I32Add);
++        set(L_ADDR);
++        bool first = true;
++        for (u32 r = 0; r < 16; r++) {
++            if (!(in.lsm.reg_list & (1u << r)))
++                continue;
++            if (!first) {
++                get(L_ADDR), i32c(4), op(Op::I32Add), set(L_ADDR);
++            }
++            first = false;
++            if (load) {
++                PushRead(4, L_ADDR), setR(r);
++            } else {
++                getR(r), set(L_VAL), Write(4, L_ADDR, L_VAL);
++            }
++        }
++        if (in.lsm.flags & 0x01) {
++            get(T0), i32c(static_cast<u32>(static_cast<s32>(in.lsm.wb_delta))), op(Op::I32Add);
++            setR(in.lsm.rn);
++        }
++        if (load && (in.lsm.reg_list & 0x8000)) {
++            getR(15), set(T2);
++            ExitDynamic(T2, t_after);
++        }
++        EndCond(in);
++        break;
++    }
++
++    // ---------------- Branches ----------------
++    case Opcode::B:
++        BeginCond(in, false);
++        ExitConst(in.branch.target, t_after, -1);
++        EndCond(in);
++        break;
++    case Opcode::Bl:
++        BeginCond(in, false);
++        i32c(in.branch.lr), setR(14);
++        ExitConst(in.branch.target, t_after, -1);
++        EndCond(in);
++        break;
++    case Opcode::Bx:
++        BeginCond(in, false);
++        getR(in.branch.rm), set(T2);
++        ExitDynamic(T2, t_after);
++        EndCond(in);
++        break;
++    case Opcode::Blx:
++        BeginCond(in, false);
++        i32c(pc_ + 4), setR(14);
++        getR(in.branch.rm), set(T2); // read after the LR write, as the interpreter
++        ExitDynamic(T2, t_after);
++        EndCond(in);
++        break;
++    case Opcode::BlxImm:
++        BeginCond(in, false);
++        i32c(in.branch.lr), setR(14);
++        ExitConst(in.branch.target, t_after, in.branch.rm != 0 ? 1 : 0);
++        EndCond(in);
++        break;
++
++    // ---------------- Fused compare + branch (cond is always AL) ----------------
++    case Opcode::FusedSubsBcc:
++    case Opcode::FusedSubsRegBcc:
++    case Opcode::FusedCmpBcc:
++    case Opcode::FusedCmpRegBcc: {
++        const bool reg = o == Opcode::FusedSubsRegBcc || o == Opcode::FusedCmpRegBcc;
++        getR(in.fused.rn), set(T0);
++        if (reg)
++            getR(in.fused.rm);
++        else
++            i32c(in.fused.imm);
++        set(L_FB);
++        get(T0), set(L_FA);
++        get(L_FA), get(L_FB), op(Op::I32Sub), set(L_FR);
++        CommitFlags(FlagKind::Sub);
++        if (o == Opcode::FusedSubsBcc || o == Opcode::FusedSubsRegBcc) {
++            get(L_FR), setR(in.rd);
++        }
++        fused_branch(in.fused.branch_cond);
++        pc_ += in.fused.combined_size;
++        ticks_ = t_after;
++        return true;
++    }
++    case Opcode::FusedTstBcc:
++    case Opcode::FusedTstRegBcc:
++    case Opcode::FusedTeqBcc:
++    case Opcode::FusedTeqRegBcc: {
++        const bool reg = o == Opcode::FusedTstRegBcc || o == Opcode::FusedTeqRegBcc;
++        const bool teq = o == Opcode::FusedTeqBcc || o == Opcode::FusedTeqRegBcc;
++        Materialize(); // V (and maybe C) from the previous flags
++        getR(in.fused.rn);
++        if (reg)
++            getR(in.fused.rm);
++        else
++            i32c(in.fused.imm);
++        op(teq ? Op::I32Xor : Op::I32And), set(L_FR);
++        if (!reg && in.fused.rm == 0xFE) {
++            i32c((in.fused.imm >> 31) & 1);
++        } else {
++            PushC();
++        }
++        set(L_FC);
++        CommitFlags(FlagKind::Logic);
++        fused_branch(in.fused.branch_cond);
++        pc_ += in.fused.combined_size;
++        ticks_ = t_after;
++        return true;
++    }
++    case Opcode::FusedAddCmpBcc:
++        getR(in.fused.rn), i32c(in.fused.imm), op(Op::I32Add), setR(in.rd);
++        getR(in.rd), set(L_FA);
++        getR(in.fused.rm), set(L_FB); // read after the ADD wrote rd
++        get(L_FA), get(L_FB), op(Op::I32Sub), set(L_FR);
++        CommitFlags(FlagKind::Sub);
++        fused_branch(in.fused.branch_cond);
++        pc_ += in.fused.combined_size;
++        ticks_ = t_after;
++        return true;
++
++    // ---------------- Misc ----------------
++    case Opcode::Clz:
++    case Opcode::Sxtb:
++    case Opcode::Sxth:
++    case Opcode::Uxtb:
++    case Opcode::Uxth:
++    case Opcode::Rev:
++    case Opcode::Rev16:
++    case Opcode::Revsh:
++        BeginCond(in, false);
++        getR(in.dp.rm);
++        switch (o) {
++        case Opcode::Clz:
++            op(Op::I32Clz);
++            break;
++        case Opcode::Sxtb:
++        case Opcode::Sxth:
++        case Opcode::Uxtb:
++        case Opcode::Uxth:
++            if (in.dp.shift_imm) {
++                i32c(in.dp.shift_imm), op(Op::I32Rotr);
++            }
++            if (o == Opcode::Sxtb)
++                op(Op::I32Extend8S);
++            else if (o == Opcode::Sxth)
++                op(Op::I32Extend16S);
++            else
++                i32c(o == Opcode::Uxtb ? 0xFF : 0xFFFF), op(Op::I32And);
++            break;
++        case Opcode::Rev: // (rotr(v, 8) & 0xFF00FF00) | (rotl(v, 8) & 0x00FF00FF)
++            set(T0);
++            get(T0), i32c(8), op(Op::I32Rotr), i32c(0xFF00FF00u), op(Op::I32And);
++            get(T0), i32c(8), op(Op::I32Rotl), i32c(0x00FF00FFu), op(Op::I32And);
++            op(Op::I32Or);
++            break;
++        case Opcode::Rev16:
++            set(T0);
++            get(T0), i32c(0xFF00FF00u), op(Op::I32And), i32c(8), op(Op::I32ShrU);
++            get(T0), i32c(0x00FF00FFu), op(Op::I32And), i32c(8), op(Op::I32Shl);
++            op(Op::I32Or);
++            break;
++        default: // Revsh
++            set(T0);
++            get(T0), i32c(0xFF), op(Op::I32And), i32c(8), op(Op::I32Shl);
++            get(T0), i32c(8), op(Op::I32ShrU), i32c(0xFF), op(Op::I32And), op(Op::I32Or);
++            op(Op::I32Extend16S);
++            break;
++        }
++        setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::Movt:
++        BeginCond(in, false);
++        getR(in.rd), i32c(0xFFFF), op(Op::I32And), i32c(in.dp.imm << 16), op(Op::I32Or);
++        setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::Bfc:
++    case Opcode::Bfi:
++    case Opcode::Sbfx:
++    case Opcode::Ubfx: {
++        const u32 lsb = in.dp.imm, width = in.dp.shift_imm;
++        if (width < 1 || width > 32 || lsb > 31)
++            return false;
++        const u32 field = static_cast<u32>(0xFFFFFFFFull >> (32 - width));
++        const u32 mask = field << lsb;
++        BeginCond(in, false);
++        switch (o) {
++        case Opcode::Bfc:
++            getR(in.rd), i32c(~mask), op(Op::I32And);
++            break;
++        case Opcode::Bfi:
++            getR(in.rd), i32c(~mask), op(Op::I32And);
++            getR(in.dp.rn), i32c(lsb), op(Op::I32Shl), i32c(mask), op(Op::I32And), op(Op::I32Or);
++            break;
++        case Opcode::Ubfx:
++            getR(in.dp.rn), i32c(lsb), op(Op::I32ShrU), i32c(field), op(Op::I32And);
++            break;
++        default: // Sbfx
++            getR(in.dp.rn), i32c(lsb), op(Op::I32ShrU), i32c(field), op(Op::I32And);
++            if (width < 32) {
++                i32c(32 - width), op(Op::I32Shl), i32c(32 - width), op(Op::I32ShrS);
++            }
++            break;
++        }
++        setR(in.rd);
++        EndCond(in);
++        break;
++    }
++    case Opcode::Uxtab:
++    case Opcode::Uxtah:
++    case Opcode::Sxtab:
++    case Opcode::Sxtah:
++        BeginCond(in, false);
++        getR(in.dp.rn);
++        getR(in.dp.rm);
++        if (in.dp.shift_imm) {
++            i32c(in.dp.shift_imm), op(Op::I32Rotr);
++        }
++        if (o == Opcode::Uxtab)
++            i32c(0xFF), op(Op::I32And);
++        else if (o == Opcode::Uxtah)
++            i32c(0xFFFF), op(Op::I32And);
++        else if (o == Opcode::Sxtab)
++            op(Op::I32Extend8S);
++        else
++            op(Op::I32Extend16S);
++        op(Op::I32Add);
++        setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::Pkhbt:
++        BeginCond(in, false);
++        getR(in.dp.rn), i32c(0xFFFF), op(Op::I32And);
++        getR(in.dp.rm), i32c(in.dp.shift_imm), op(Op::I32Shl), i32c(0xFFFF0000u), op(Op::I32And);
++        op(Op::I32Or), setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::Pkhtb:
++        BeginCond(in, false);
++        getR(in.dp.rn), i32c(0xFFFF0000u), op(Op::I32And);
++        getR(in.dp.rm), i32c(in.dp.shift_imm == 0 ? 31 : in.dp.shift_imm), op(Op::I32ShrS);
++        i32c(0xFFFF), op(Op::I32And), op(Op::I32Or), setR(in.rd);
++        EndCond(in);
++        break;
++    case Opcode::Mrc: {
++        BeginCond(in, false);
++        const u32 crn = in.dp.rn, crm = in.dp.rm, opc1 = in.dp.shift_imm, opc2 = in.dp.imm;
++        if (crn == 13 && opc1 == 0 && crm == 0 && (opc2 == 2 || opc2 == 3)) {
++            get(L_STATE), mem(Op::I32Load, 2, opc2 == 2 ? OFF_UPRW : OFF_URO);
++        } else {
++            i32c(0);
++        }
++        setR(in.rd);
++        EndCond(in);
++        break;
++    }
++
++    default:
++        if (o >= Opcode::VmovArmToS && o <= Opcode::VstmD) {
++            const bool writes_flags = o == Opcode::Vmrs && in.vfp.rt == 15;
++            BeginCond(in, writes_flags);
++            EmitVfp(in);
++            EndCond(in);
++            break;
++        }
++        return false;
++    }
++
++    pc_ = next_pc;
++    ticks_ = t_after;
++    return true;
++}
++
++bool Compiler::CompileBlock(const BasicBlock& block, Bytes& module) {
++    pc_ = block.start_pc;
++    start_pc_ = block.start_pc;
++    ticks_ = 0;
++    // The body sits in a loop: self-branches continue it (ExitConst)
++    op(Op::Loop), op(Op::BlockVoid);
++    // Instructions plus the EndBlock terminator
++    for (u32 i = 0; i <= block.inst_count; i++) {
++        const DecodedInst& in = block.instructions[i];
++        if (!EmitInst(in))
++            return false;
++        if (in.opcode == Opcode::EndBlock)
++            break;
++    }
++    op(Op::Unreachable);
++    op(Op::End); // loop
++    op(Op::Unreachable);
++    op(Op::End);
++
++    // Prologue: page table pointer, the registers and flags the body needs
++    Bytes pro;
++    pro.uleb(4); // local groups
++    pro.uleb(NUM_I32), pro.byte(I32);
++    pro.uleb(NUM_I64), pro.byte(I64);
++    pro.uleb(NUM_F32), pro.byte(F32);
++    pro.uleb(NUM_F64), pro.byte(F64);
++    auto emit_load = [&pro](u32 local, u32 offset) {
++        pro.byte(Op::LocalGet), pro.uleb(L_STATE);
++        pro.byte(Op::I32Load), pro.uleb(2), pro.uleb(offset);
++        pro.byte(Op::LocalSet), pro.uleb(local);
++    };
++    emit_load(L_PP, OFF_PP);
++    for (u32 r = 0; r < 16; r++) {
++        if (need_load_ & (1u << r))
++            emit_load(L_R0 + r, OFF_REGS + r * 4);
++    }
++    if (nzcv_need_load_)
++        emit_load(L_NZCV, OFF_NZCV);
++
++    Bytes body;
++    body.append(pro);
++    body.append(c_);
++
++    // Module
++    module.d = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
++    Bytes types;
++    types.uleb(2);
++    types.byte(0x60), types.uleb(1), types.byte(I32), types.uleb(1), types.byte(I32); // (i32)->i32
++    types.byte(0x60), types.uleb(2), types.byte(I32), types.byte(I32), types.uleb(0); // (i32,i32)
++    module.section(1, types);
++
++    Bytes imports;
++    imports.uleb(7);
++    imports.name("e"), imports.name("m");
++    imports.byte(0x02), imports.byte(0x03), imports.uleb(0), imports.uleb(65536); // shared memory
++    static const char* const fn_names[6] = {"r8", "r16", "r32", "w8", "w16", "w32"};
++    for (u32 i = 0; i < 6; i++) {
++        imports.name("e"), imports.name(fn_names[i]);
++        imports.byte(0x00), imports.uleb(i < 3 ? 0 : 1);
++    }
++    module.section(2, imports);
++
++    Bytes funcs;
++    funcs.uleb(1), funcs.uleb(0);
++    module.section(3, funcs);
++
++    Bytes exports;
++    exports.uleb(1), exports.name("f"), exports.byte(0x00), exports.uleb(6);
++    module.section(7, exports);
++
++    Bytes code;
++    code.uleb(1);
++    code.uleb(body.d.size());
++    code.append(body);
++    module.section(10, code);
++    return true;
++}
++
++} // namespace
++
++void SetMemory(Memory::MemorySystem* memory) {
++    g_memory = memory;
++}
++
++u32 g_free_reason = 0;
++std::array<u64, 4> g_free_by_reason{};
++
++void Free(u32 fn) {
++    g_stats.freed++;
++    g_free_by_reason[g_free_reason & 3]++;
++#ifdef __EMSCRIPTEN__
++    gb3ds_jit_free(static_cast<int>(fn));
++#endif
++}
++
++namespace {
++struct StashEntry {
++    u32 end_pc;
++    u32 sum;
++    u32 fn;
++};
++std::unordered_map<u64, StashEntry> g_stash;
++constexpr size_t STASH_LIMIT = 32768;
++u64 g_reused = 0;
++
++u64 StashKey(u32 pc, bool thumb) {
++    return pc | (u64{thumb} << 32);
++}
++} // namespace
++
++void Stash(u32 pc, bool thumb, u32 end_pc, u32 sum, u32 fn) {
++    g_free_reason = 0;
++    if (g_stash.size() >= STASH_LIMIT) {
++        for (auto& [key, entry] : g_stash) {
++            Free(entry.fn);
++        }
++        g_stash.clear();
++    }
++    auto [it, inserted] = g_stash.try_emplace(StashKey(pc, thumb), StashEntry{end_pc, sum, fn});
++    if (!inserted) {
++        Free(it->second.fn);
++        it->second = StashEntry{end_pc, sum, fn};
++    }
++}
++
++bool Stashed(u32 pc, bool thumb) {
++    return !g_stash.empty() && g_stash.count(StashKey(pc, thumb));
++}
++
++u32 Unstash(u32 pc, bool thumb, u32 end_pc, u32 sum) {
++    auto it = g_stash.find(StashKey(pc, thumb));
++    if (it == g_stash.end()) {
++        return 0;
++    }
++    const StashEntry entry = it->second;
++    g_stash.erase(it);
++    if (entry.end_pc != end_pc || entry.sum != sum) {
++        g_free_reason = 2;
++        Free(entry.fn);
++        return 0;
++    }
++    g_reused++;
++    return entry.fn;
++}
++
++void StashClear() {
++    g_free_reason = 3;
++    for (auto& [key, entry] : g_stash) {
++        Free(entry.fn);
++    }
++    g_stash.clear();
++}
++
++void StashInvalidate(u32 start, u64 end) {
++    g_free_reason = 1;
++    for (auto it = g_stash.begin(); it != g_stash.end();) {
++        const u32 pc = static_cast<u32>(it->first);
++        if (pc < end && it->second.end_pc > start) {
++            Free(it->second.fn);
++            it = g_stash.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++u32 Compile(const BasicBlock& block, bool journal) {
++#ifdef __EMSCRIPTEN__
++    if (block.IsThumb()) {
++        g_stats.rejected++;
++        return 1;
++    }
++    for (u32 i = 0; i < block.inst_count; i++) {
++        if (!Supported(block.instructions[i])) {
++            g_stats.rejected++;
++            g_stats.reject_ops[static_cast<size_t>(block.instructions[i].opcode)]++;
++            return 1;
++        }
++    }
++    const double t0 = emscripten_get_now();
++    // Diagnostic mode 3: all stores through the helpers (no inline fast path)
++    Compiler compiler(journal || g_mode == 3);
++    Bytes module;
++    if (!compiler.CompileBlock(block, module)) {
++        g_stats.rejected++;
++        return 1;
++    }
++    auto ptr = [](auto fn) { return static_cast<int>(reinterpret_cast<uintptr_t>(fn)); };
++    const int idx = gb3ds_jit_install(
++        module.d.data(), static_cast<int>(module.d.size()), ptr(&SlowRead8), ptr(&SlowRead16),
++        ptr(&SlowRead32), ptr(journal ? &JournalWrite8 : &SlowWrite8),
++        ptr(journal ? &JournalWrite16 : &SlowWrite16),
++        ptr(journal ? &JournalWrite32 : &SlowWrite32));
++    g_stats.compile_ms += emscripten_get_now() - t0;
++    if (idx <= 1) {
++        g_stats.install_failed++;
++        return 1;
++    }
++    g_stats.compiled++;
++    g_stats.code_bytes += module.d.size();
++    return static_cast<u32>(idx);
++#else
++    (void)block;
++    (void)journal;
++    return 1;
++#endif
++}
++
++void JournalBegin() {
++    g_journal.clear();
++}
++
++const std::vector<JournalEntry>& JournalEnd() {
++    return g_journal;
++}
++
++void JournalUndo() {
++    for (auto it = g_journal.rbegin(); it != g_journal.rend(); ++it) {
++        switch (it->size) {
++        case 1:
++            g_memory->Write8(it->addr, static_cast<u8>(it->old_value));
++            break;
++        case 2:
++            g_memory->Write16(it->addr, static_cast<u16>(it->old_value));
++            break;
++        default:
++            g_memory->Write32(it->addr, it->old_value);
++            break;
++        }
++    }
++}
++
++void CountClear(bool page_table_switch) {
++    (page_table_switch ? g_stats.pt_clears : g_stats.clears)++;
++}
++
++void CountMismatch() {
++    g_stats.mismatches++;
++}
++
++void MaybePrintStats() {
++#ifdef __EMSCRIPTEN__
++    // Run() calls this constantly: only read the clock every 4096 calls
++    static u32 calls = 0;
++    if (++calls & 4095)
++        return;
++    static double last = 0;
++    const double now = emscripten_get_now();
++    if (now - last < 10000)
++        return;
++    last = now;
++    std::string line = fmt::format(
++        "[jit] compiled {} ({} KB, {:.0f} ms), freed {}, cache clears {} + {} page table, rejected {}, "
++        "install failures {}, mismatches {}",
++        g_stats.compiled, g_stats.code_bytes / 1024, g_stats.compile_ms, g_stats.freed,
++        g_stats.clears, g_stats.pt_clears, g_stats.rejected, g_stats.install_failed, g_stats.mismatches);
++    // Most common first unsupported opcodes in rejected blocks
++    std::vector<std::pair<u32, u32>> top;
++    for (u32 op = 0; op < g_stats.reject_ops.size(); op++) {
++        if (g_stats.reject_ops[op])
++            top.push_back({g_stats.reject_ops[op], op});
++    }
++    std::sort(top.rbegin(), top.rend());
++    if (top.size() > 10)
++        top.resize(10);
++    line += fmt::format(" (evicted {}, invalidated {}, re-decoded {}, cleared {})",
++                        g_free_by_reason[0], g_free_by_reason[1], g_free_by_reason[2],
++                        g_free_by_reason[3]);
++    line += fmt::format(", stash {} kept / {} reused", g_stash.size(), g_reused);
++    line += "; rejected by op:";
++    for (const auto& [n, op] : top) {
++        line += fmt::format(" {}={}", op, n);
++    }
++    std::printf("%s\n", line.c_str());
++#endif
++}
++
++} // namespace Core::FastInterp::WasmJit
+diff --git a/src/core/arm/fastinterp/fastinterp_wasmjit.h b/src/core/arm/fastinterp/fastinterp_wasmjit.h
+new file mode 100644
+index 000000000..57898e951
+--- /dev/null
++++ b/src/core/arm/fastinterp/fastinterp_wasmjit.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the misc/licenses/gplv2.txt file included.
++
++// WebAssembly block compiler for FastInterp (web builds only).
++//
++// Hot ARM-mode basic blocks are translated into a tiny WebAssembly module with
++// one function `(InterpreterState*) -> ticks`, which the browser compiles to
++// native code. The module imports the emulator's own linear memory, so guest
++// RAM is accessed through the same page table the interpreter uses. The
++// function is installed into the emulator's indirect function table, and the
++// returned table index is called through an ordinary C function pointer.
++//
++// Each compiled function reproduces the interpreter handlers exactly (same
++// operation order, same flag formulas, same tick counts); ?jit=2 checks every
++// compiled block against the interpreter at run time. Blocks containing any
++// unsupported instruction (Thumb, SVC, exclusives, ...) stay interpreted.
++
++#pragma once
++
++#include <vector>
++#include "common/common_types.h"
++#include "core/arm/fastinterp/fastinterp_types.h"
++
++namespace Memory {
++class MemorySystem;
++}
++
++namespace Core::FastInterp::WasmJit {
++
++/// 0 = off, 1 = compile hot blocks, 2 = compile and verify each run against the interpreter
++extern int g_mode;
++/// Diagnostic: instruction groups to keep interpreted
++extern int g_off_mask;
++
++/// Hot blocks are compiled once they have run this many times
++constexpr u32 COMPILE_THRESHOLD = 1500;
++
++using JitFn = u32 (*)(InterpreterState*);
++
++/// Memory system used by the slow-path helpers (unmapped pages, MMIO)
++void SetMemory(Memory::MemorySystem* memory);
++
++/// Compile an ARM-mode block. Returns the table index of the compiled function
++/// (> 1), or 1 if the block cannot be compiled. With journal set, every guest
++/// store goes through the journaling helper (verify mode).
++u32 Compile(const BasicBlock& block, bool journal);
++
++/// Store journal for verify mode
++struct JournalEntry {
++    u32 addr;
++    u8 size;
++    u32 old_value;
++    u32 new_value;
++};
++void JournalBegin();
++/// Stops journaling; returns the stores made since JournalBegin
++const std::vector<JournalEntry>& JournalEnd();
++/// Restores memory to its state at JournalBegin
++void JournalUndo();
++
++/// Called from FastInterp::Run when the stats interval has passed
++void MaybePrintStats();
++void CountMismatch();
++void CountClear(bool page_table_switch);
++/// Evicted-block stash: true if a compiled function is kept for pc
++bool Stashed(u32 pc, bool thumb);
++/// Takes the stashed function for pc if the block still has the same extent and code
++u32 Unstash(u32 pc, bool thumb, u32 end_pc, u32 sum);
++
++} // namespace Core::FastInterp::WasmJit
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
 index f415ceceb..a9b997d40 100644
 --- a/src/video_core/gpu.cpp
@@ -3474,48 +6173,3 @@ index afe6d094a..9feb66e84 100644
  };
  DECLARE_ENUM_FLAG_OPERATORS(AttribLoadFlags)
  
-diff --git a/src/video_core/web_timing.h b/src/video_core/web_timing.h
-new file mode 100644
-index 000000000..457bd2442
---- /dev/null
-+++ b/src/video_core/web_timing.h
-@@ -0,0 +1,39 @@
-+// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
-+// Licensed under GPLv2 or any later version
-+// Refer to the license.txt file included.
-+
-+#pragma once
-+
-+// Web build: wall time spent in parts of the emulated frame, read by the frontend.
-+#ifdef __EMSCRIPTEN__
-+#include <optional>
-+#include <emscripten.h>
-+
-+namespace VideoCore::WebTiming {
-+// Draw: whole RasterizerOpenGL::Draw; DrawSetup: framebuffer, state and texture surfaces;
-+// DrawBatch: shader, LUTs, uniforms, vertex upload and the GL draw; SwDraw: software vertex path.
-+enum Part { GpuCommands, GpuTransfers, Present, Draw, DrawSetup, DrawBatch, SwDraw, Count };
-+extern double ms[Count];
-+extern int depth[Count];
-+extern bool per_draw; // per-draw parts (Draw and after) only with --timing=2: a clock read costs
-+
-+struct Scope {
-+    explicit Scope(Part p)
-+        : part(p), outer(depth[p]++ == 0 && (p < Draw || per_draw)),
-+          t0(outer ? emscripten_get_now() : 0) {}
-+
-+    ~Scope() {
-+        depth[part]--;
-+        if (outer) {
-+            ms[part] += emscripten_get_now() - t0;
-+        }
-+    }
-+    Part part;
-+    bool outer;
-+    double t0;
-+};
-+} // namespace VideoCore::WebTiming
-+#define WEB_TIMING_SCOPE(part) ::VideoCore::WebTiming::Scope web_timing_scope_{::VideoCore::WebTiming::part}
-+#else
-+#define WEB_TIMING_SCOPE(part)
-+#endif
