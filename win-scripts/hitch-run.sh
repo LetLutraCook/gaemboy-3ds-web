@@ -4,7 +4,7 @@
 #   usage: hitch-run.sh <label> <vulkan|d3d11|default> <fresh|keep> [extra URL params, e.g. "&glperf=0"]
 # fresh = new Edge profile (first visit: no shader cache, no local ROM copy); keep = reload, same profile.
 W=C:/Users/lutra/git/baselines/win-scripts
-S=C:/Users/lutra/AppData/Local/Temp/claude/s/703363640356/scratchpad
+S=C:/Users/lutra/AppData/Local/Temp/claude/s/510859588834/scratchpad
 ROM='C:\Users\lutra\roms\3ds\nsmb2.3ds'
 cd $W || exit 1
 if [ "$3" = fresh ]; then powershell -NoProfile -ExecutionPolicy Bypass -File fresh-edge.ps1 -Angle $2 > /dev/null || exit 1; fi
