@@ -1,1 +1,1 @@
-const n=document.getElementById('notice'); const a=n.hidden?'':n.textContent; await new Promise(r=>setTimeout(r,9000)); const stays=!n.hidden; n.click(); await new Promise(r=>setTimeout(r,1500)); return {a,stays,closedStaysClosed:n.hidden,status:document.getElementById('game-status').textContent}
+return window.__gb3ds.logHistory.filter(l=>/moment the graphics|Error load/.test(l))

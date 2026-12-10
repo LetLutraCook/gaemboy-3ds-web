@@ -1,10 +1,10 @@
 // Hosts the Emscripten module in a dedicated worker so the user's game file can be mounted with
 // WORKERFS: the core reads it lazily (FileReaderSync on slices), nothing is copied into memory or
 // uploaded anywhere. Saves live in IDBFS (IndexedDB) and are flushed periodically.
-import createGaemboy3DS from './gaemboy3ds.js?v=33';
-import { createSaveArchive } from './gaemboy3ds-archive.js?v=33';
-import { stepNeeded } from './gaemboy3ds-lockstep.js?v=33';
-const ASSET_VERSION = '33';
+import createGaemboy3DS from './gaemboy3ds.js?v=34';
+import { createSaveArchive } from './gaemboy3ds-archive.js?v=34';
+import { stepNeeded } from './gaemboy3ds-lockstep.js?v=34';
+const ASSET_VERSION = '34';
 
 const SAVES = '/gaemboy/3ds/saves';
 // libctru homebrew only start NDSP if sdmc:/3ds/dspfirm.cdc exists; Azahar's HLE DSP ignores
@@ -617,6 +617,31 @@ function slotPath(slot) {
   return `${stateDir()}/slot-${slot}.gb3dsstate`;
 }
 
+// The moment the graphics were lost, kept until the game runs again (in this page or a later visit).
+const recoveryPath = () => `${stateDir()}/recovery.gb3dsstate`;
+function saveRecovery() {
+  if (!mod || storageError) return false;
+  ensurePath(mod.FS, stateDir());
+  const t0 = performance.now();
+  const ok = !!callWithStrings([recoveryPath()], (name) => mod._gb3ds_save_state_file(name));
+  if (!ok && mod.FS.analyzePath(recoveryPath()).exists) mod.FS.unlink(recoveryPath());
+  logLine(`[gaemboy] state after the graphics loss ${ok ? 'saved' : 'not available'} (${(performance.now() - t0).toFixed(0)} ms)`);
+  return ok;
+}
+// True if the game continued from such a moment. It is used once, so a bad one cannot block the game.
+function loadRecovery() {
+  const path = recoveryPath();
+  if (!mod.FS.analyzePath(path).exists) return false;
+  let ok = false;
+  try {
+    ok = !!callWithStrings([path], (name) => mod._gb3ds_load_state_file(name));
+  } finally {
+    mod.FS.unlink(path);
+  }
+  logLine(`[gaemboy] ${ok ? 'continued from' : 'could not load'} the moment the graphics were lost`);
+  return ok;
+}
+
 function listSlots() {
   return Array.from({ length: SLOT_COUNT }, (_, index) => {
     const slot = index + 1;
@@ -852,8 +877,22 @@ self.onmessage = async ({ data }) => {
     // Without a context the core cannot run (it stops and reports an error every frame): stop the
     // frame loop and store the game's own saves now, so a reload continues from them.
     loop.stopped = true;
-    syncSaves('WebGL context lost').catch((err) => logLine(`[gaemboy] sync failed: ${err}`));
     post('context-lost');
+    // Keep the exact moment too: the page starts a new emulator that continues from it.
+    const save = async () => {
+      let ok = false;
+      try {
+        ok = saveRecovery();
+      } catch (err) {
+        logLine(`[gaemboy] state after the graphics loss not saved: ${err}`);
+      }
+      await syncSaves('WebGL context lost').catch((err) => {
+        ok = false;
+        logLine(`[gaemboy] sync failed: ${err}`);
+      });
+      post('context-saved', { ok });
+    };
+    commandQueue = commandQueue.then(save, save);
   });
   try {
     gameKey = await fingerprint(file);
@@ -910,6 +949,11 @@ self.onmessage = async ({ data }) => {
       netRing: mod._gb3ds_net_ring?.(),
     });
     if (!storageError && Atomics.load(new Int32Array(mod.wasmMemory.buffer), mod._gb3ds_state() >> 2) === 2) {
+      try {
+        if (loadRecovery()) post('recovered');
+      } catch (err) {
+        logLine(`[gaemboy] could not continue from the graphics loss: ${err}`);
+      }
       try {
         restoreCheats();
       } catch (err) {

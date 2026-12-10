@@ -4,7 +4,7 @@
 //       with WebRTC. A PeerJS-compatible broker only introduces them to each other.
 //   { "mode": "server", "url": "multiplayer" }   a WebSocket to server/server.mjs (relative to the
 //       page, or a full wss:// address), which runs the rooms and relays everything.
-import { PROTOCOL, Room, T, decode, encode, randomCode } from './gaemboy3ds-room.js?v=33';
+import { PROTOCOL, Room, T, decode, encode, randomCode } from './gaemboy3ds-room.js?v=34';
 
 const CONNECT_TIMEOUT_MS = 20000;
 const PEER_PREFIX = 'gaemboy3ds-';

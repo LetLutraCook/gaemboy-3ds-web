@@ -11,9 +11,9 @@ const OFF = {
 };
 import {
   forgetRootHandle, gamesFromFileList, loadRootHandle, metadataOf, openGame, saveRootHandle, scanDirectoryHandle,
-} from './gaemboy3ds-library.js?v=33';
-import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=33';
-import { bindTouchControls } from './gaemboy3ds-touch.js?v=33';
+} from './gaemboy3ds-library.js?v=34';
+import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=34';
+import { bindTouchControls } from './gaemboy3ds-touch.js?v=34';
 
 const STATE_SIZE = 372;
 const STATUS = ['starting', 'loading…', 'running', 'error'];
@@ -34,7 +34,7 @@ const PAD_BUTTONS = { 0: 0, 1: 8, 2: 1, 3: 9, 4: 10, 5: 11, 6: 12, 7: 13, 8: 2, 
 const PAD_DEADZONE = 0.15;
 
 const $ = (id) => document.getElementById(id);
-const canvas = $('screen');
+let canvas = $('screen');
 const gameMenu = $('game-menu');
 const touchControls = bindTouchControls($('touch-controls'));
 
@@ -68,7 +68,7 @@ window.__gb3ds = bench;
 // The log panel keeps the last lines only and is re-rendered at most twice a second.
 const LOG_KEEP = 400;
 const logLines = [];
-// Larger history kept only for the "Scarica log" export (freeze reports).
+// Larger history kept only for the "Download log" export (freeze reports).
 const LOG_EXPORT_KEEP = 20000;
 const logHistory = [];
 let logPushed = 0; // lines ever added to logHistory (which keeps only the latest)
@@ -276,7 +276,7 @@ async function ensureAudio() {
   if (audioCtx) return;
   try {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
-    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=33');
+    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=34');
     audioNode = new AudioWorkletNode(audioCtx, 'gaemboy3ds-audio', { outputChannelCount: [2] });
     audioNode.connect(audioCtx.destination);
     audioNode.port.onmessage = ({ data }) => { if (data.type === 'stats') bench.audio = data; };
@@ -297,14 +297,67 @@ function initAudio() {
 }
 
 // ---------------------------------------------------------------- boot
+// The graphics can be lost while playing (a driver reset, or the browser restarting its GPU process,
+// e.g. while many shaders compile). The worker saves that moment; a new worker with a new canvas
+// continues from it without leaving the page.
+let graphicsLost = false;
+let loopsStarted = false;
+let gameFile = null;
+const recoveries = [];
+const RELOAD_HINT = 'Reload the page and open the game again: it continues from where it stopped.';
+const canUseWebGL = () => {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl) return false;
+  const ok = !gl.isContextLost();
+  gl.getExtension('WEBGL_lose_context')?.loseContext(); // do not keep a spare context alive
+  return ok;
+};
+async function recoverGraphics(saved) {
+  const now = performance.now();
+  while (recoveries.length && now - recoveries[0] > 600000) recoveries.shift();
+  if (!saved) {
+    notice('The graphics stopped and this moment could not be saved. Reload the page to continue from your last in-game save.', 'bad', true);
+    return;
+  }
+  if (recoveries.length >= 4) {
+    notice(`The graphics keep stopping. ${RELOAD_HINT}`, 'bad', true);
+    return;
+  }
+  recoveries.push(now);
+  // The browser needs a moment to restart its graphics, and may refuse them for up to 2 minutes.
+  for (let wait = 0; ; wait++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (canUseWebGL()) break;
+    if (wait === 8) notice(`Waiting for the browser to allow graphics again… ${RELOAD_HINT}`, 'bad', true);
+    if (wait >= 150) return;
+  }
+  log('[video] restarting the emulator after the graphics loss');
+  worker.terminate();
+  worker = null;
+  memory = loopStats = null;
+  cameraBuffer = 0;
+  const fresh = canvas.cloneNode(false);
+  canvas.replaceWith(fresh);
+  canvas = fresh;
+  bindScreen();
+  resetInput();
+  lastSeq = lastMsgSeq = lastCommits = 0;
+  lastCoreMsg = { text: '', repeats: 0 };
+  sentRefresh = 0;
+  logTotal = 0;
+  Object.assign(watchdog, { frames: -1, since: performance.now(), reported: false });
+  boot(gameFile);
+}
+
 function boot(file) {
   if (worker) return;
+  gameFile = file;
   for (const id of ['demo', 'demo3d']) $(id).disabled = true;
   $('pick').disabled = true;
   $('rom-info').textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB · read locally, nothing uploaded`;
   log(`Starting ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
   const t0 = performance.now();
-  worker = new Worker('./gaemboy3ds-worker.js?v=33', { type: 'module' });
+  worker = new Worker('./gaemboy3ds-worker.js?v=34', { type: 'module' });
   $('selection-view').hidden = $('selection-footer').hidden = true;
   $('game-view').hidden = false;
   document.body.classList.add('playing');
@@ -337,7 +390,8 @@ function boot(file) {
         break;
       case 'error':
         $('game-status').textContent = 'Loading failed: open the Menu to change game.';
-        notice(`Error loading the module: ${data.message}`, 'bad', true);
+        notice(graphicsLost ? `The game could not restart by itself. ${RELOAD_HINT}`
+          : `Error loading the module: ${data.message}`, 'bad', true);
         log(`[error] ${data.message}`);
         failRequests(data.message);
         break;
@@ -346,8 +400,15 @@ function boot(file) {
         break;
       case 'context-lost':
         bench.contextLost = (bench.contextLost || 0) + 1;
-        notice('The graphics stopped (WebGL context lost). Reload the page to continue: ' +
-          'your in-game saves are safe.', 'bad', true);
+        graphicsLost = true;
+        failRequests('The graphics stopped.');
+        if (multiplayer.active) multiplayer.leave(); // the other console cannot wait for this
+        break;
+      case 'context-saved':
+        recoverGraphics(data.ok);
+        break;
+      case 'recovered':
+        notice('The graphics stopped for a moment. The game continues from where it was.');
         break;
       case 'response': {
         const request = pendingRequests.get(data.id);
@@ -384,8 +445,13 @@ function boot(file) {
         refreshFeatureControls();
         if (storageAvailable && readI('status') === 2) initializeFeatures();
         initAudio();
-        requestAnimationFrame(frame);
-        setInterval(updateStats, 250);
+        graphicsLost = false;
+        if (!loopsStarted) {
+          loopsStarted = true;
+          requestAnimationFrame(frame);
+          setInterval(updateStats, 250);
+        }
+        if (microphoneBuffer) worker.postMessage({ type: 'microphone-buffer', buffer: microphoneBuffer });
         if (data.netRing && readI('status') === 2) multiplayer.attach(memory, data.netRing, loopStats);
         break;
       default:
@@ -421,6 +487,9 @@ function boot(file) {
   if (new URLSearchParams(location.search).get('timing') === '2') extraArgs.push('--timing=2');
   { const lut = new URLSearchParams(location.search).get('lut');
     extraArgs.push(`--lut=${/^[0-2]$/.test(lut || '') ? lut : 3}`); }
+  // ?links=N: most shader links requested by the game at once (default 4, 0 = no limit).
+  { const links = new URLSearchParams(location.search).get('links');
+    if (/^\d{1,2}$/.test(links || '')) extraArgs.push(`--max-links=${links}`); }
   // ?hold=0 shows pictures whose background still waits for its shader (default: keep the last one).
   if (new URLSearchParams(location.search).get('hold') === '0') extraArgs.push('--hold=0');
   // ?jit=1 compiles hot ARM blocks to WebAssembly; ?jit=2 also checks each compiled block against
@@ -527,6 +596,7 @@ function checkPacing(ts) {
 }
 
 function frame(ts) {
+  if (!memory) { requestAnimationFrame(frame); return; } // restarting
   checkPacing(ts);
   const acceptingInput = !gameMenu.open && !document.hidden && readI('status') === 2;
   const pad = acceptingInput ? readGamepad() : { buttons: 0, axes: [0, 0, 0, 0] };
@@ -577,7 +647,10 @@ function updateStatusPill(status, speed) {
   let progress = null; // 0..1, -1 = indeterminate, null = no bar
   let count = '';
   let tone = '';
-  if (status === 0 || status === 1) {
+  if (graphicsLost) {
+    text = 'Restoring graphics';
+    progress = -1;
+  } else if (status === 0 || status === 1) {
     text = 'Starting';
     progress = -1;
   } else if (status === 2) {
@@ -586,7 +659,7 @@ function updateStatusPill(status, speed) {
     const compiling = readI('shaderCompiling');
     if (speed >= 90) pill.slowSince = 0;
     else if (!pill.slowSince) pill.slowSince = now;
-    const stuck = watchdog.reported && !bench.contextLost ? Math.round((now - watchdog.since) / 1000) : 0;
+    const stuck = watchdog.reported ? Math.round((now - watchdog.since) / 1000) : 0;
     if (stuck) {
       // No banner over the game: this usually ends by itself when a big shader is ready.
       text = `${compiling > 0 ? 'Waiting for shaders' : 'Not responding'} · ${stuck} s`;
@@ -622,6 +695,7 @@ function updateStatusPill(status, speed) {
 
 let loadFailed = false;
 function updateStats() {
+  if (!memory) { updateStatusPill(0, 0); return; } // restarting
   const status = readI('status');
   refreshFeatureControls();
   const frames = readI('framesTotal');
@@ -673,7 +747,7 @@ function updateStats() {
       if (lastCoreMsg.repeats) log(`[core] (previous message repeated ${lastCoreMsg.repeats} times)`);
       lastCoreMsg = { text: msg, repeats: 0 };
       log(`[core] ${msg}`);
-      if (!bench.contextLost) {
+      if (!graphicsLost) {
         notice(msg, status === 3 || /encrypt|fail|error|unable|not supported/i.test(msg) ? 'bad' : 'info', status === 3);
       }
     }
@@ -691,7 +765,7 @@ function updateStats() {
 // emulator thread is stuck — a frame counter that stops while "running" means a freeze.
 const watchdog = { frames: -1, since: 0, reported: false };
 function checkFreeze(status, frames, now) {
-  if (status !== 2 || frames !== watchdog.frames || multiplayer.held) {
+  if (status !== 2 || frames !== watchdog.frames || multiplayer.held || graphicsLost) {
     if (watchdog.reported && status === 2) {
       log(`[watchdog] emulation resumed (frame ${frames})`);
     }
@@ -1162,7 +1236,7 @@ async function startMicrophone() {
   microphoneStream = stream;
   try {
     microphoneContext = new AudioContext({ latencyHint: 'interactive' });
-    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=33');
+    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=34');
     if (!pageActive) throw new Error('Page closed.');
     microphoneBuffer = new SharedArrayBuffer(12 + 65536 * 2);
     microphoneNode = new AudioWorkletNode(microphoneContext, 'gaemboy3ds-microphone', {
@@ -1330,20 +1404,23 @@ function pointer(e, down) {
   writeI('pointerY', coordinate(e.clientY, r.top, r.height));
   if (down !== undefined) writeI('pointerDown', down ? 1 : 0);
 }
-canvas.addEventListener('pointerdown', (e) => {
-  if (screenPointer !== null || !memory || gameMenu.open || readI('status') !== 2) return;
-  e.preventDefault();
-  screenPointer = e.pointerId;
-  canvas.setPointerCapture(e.pointerId);
-  pointer(e, true);
-});
-canvas.addEventListener('pointermove', (e) => { if (screenPointer === e.pointerId) pointer(e); });
+function bindScreen() {
+  canvas.addEventListener('pointerdown', (e) => {
+    if (screenPointer !== null || !memory || gameMenu.open || readI('status') !== 2) return;
+    e.preventDefault();
+    screenPointer = e.pointerId;
+    canvas.setPointerCapture(e.pointerId);
+    pointer(e, true);
+  });
+  canvas.addEventListener('pointermove', (e) => { if (screenPointer === e.pointerId) pointer(e); });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, releaseScreen);
+}
+bindScreen();
 function releaseScreen(e) {
   if (screenPointer !== e.pointerId) return;
   if (memory) writeI('pointerDown', 0);
   screenPointer = null;
 }
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, releaseScreen);
 
 // iOS Safari: stop pinch/double-tap zoom, rubber-band scroll and long-press callouts while playing.
 const playing = () => document.body.classList.contains('playing');

@@ -1,0 +1,4 @@
+const g=new OffscreenCanvas(8,8).getContext('webgl2');const e=g.getExtension('WEBGL_debug_renderer_info');
+const hp=(t,p)=>{const f=g.getShaderPrecisionFormat(t,p);return [f.rangeMin,f.rangeMax,f.precision].join('/')};
+let t='';const vs=g.createShader(g.VERTEX_SHADER);g.shaderSource(vs,'#version 300 es\nvoid main(){gl_Position=vec4(0.);}');g.compileShader(vs);const d=g.getExtension('WEBGL_debug_shaders');t=d?d.getTranslatedShaderSource(vs).slice(0,400):'no ext';
+return {ext:!!e,unmasked:e&&g.getParameter(e.UNMASKED_RENDERER_WEBGL),vendor:e&&g.getParameter(e.UNMASKED_VENDOR_WEBGL),renderer:g.getParameter(g.RENDERER),exts:g.getSupportedExtensions().join(' '),t,wide:Array.from(g.getParameter(g.ALIASED_LINE_WIDTH_RANGE)),point:Array.from(g.getParameter(g.ALIASED_POINT_SIZE_RANGE)),ua:navigator.userAgent,brave:!!navigator.brave};

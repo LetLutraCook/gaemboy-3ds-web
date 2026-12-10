@@ -1,0 +1,1 @@
+powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='brave.exe' OR Name='msedge.exe'\" | ? { \$_.CommandLine -like '*type=gpu-process*' -and \$_.CommandLine -like '*edge-test-933*' } | % { Stop-Process -Id \$_.ProcessId -Force; 'killed gpu process ' + \$_.ProcessId }"

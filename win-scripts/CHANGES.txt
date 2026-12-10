@@ -137,3 +137,9 @@ New 3DS skin, status pill, audio on slow devices:
   the worker waits for the input before the next frame. Table in docs/MULTIPLAYER.md.
 - Pokemon Omega Ruby (first test, this PC, D3D11): 60 fps in the intro and Littleroot Town, ~4.7 ms per frame in
   town; short dips while new shaders compile. Battles not reached.
+- 2026-12-10 v34. Pokemon lost the WebGL context in Brave on Windows: Brave reports the GPU as "Brave", so
+  Direct3D was not recognised and the switch-based shaders (which FXC cannot compile) were used. Direct3D
+  is now recognised from WEBGL_debug_shaders. Stored lists of the wrong shaders are dropped. At most 4
+  game shader links run at once (--max-links, ?links=N). After a context loss the worker saves the state
+  (no downloads from the lost context) and the page starts a new emulator that continues from it, also
+  after a reload. Test scripts: fresh-edge.ps1 -Brave, play-poke.sh, poke-town.sh, kill-gpu.sh.
