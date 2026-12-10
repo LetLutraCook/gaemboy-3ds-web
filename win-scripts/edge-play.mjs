@@ -27,6 +27,13 @@ const keyName = (code) => code.startsWith('Key') ? code.slice(3).toLowerCase() :
 
 for (const step of stepsArg.split(/\s+/).filter(Boolean)) {
   if (step.startsWith('wait:')) { await sleep(Number(step.slice(5))); continue; }
+  if (step.startsWith('tap:')) { // tap:x,y in screenshot (CSS) pixels
+    const [x, y] = step.slice(4).split(',').map(Number);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+    await sleep(150);
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    await sleep(250); continue;
+  }
   const [code, hold = '120'] = step.split('*');
   await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key: keyName(code) });
   await sleep(Number(hold));

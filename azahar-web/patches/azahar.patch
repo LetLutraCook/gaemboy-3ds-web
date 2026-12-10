@@ -235,7 +235,7 @@ index 814863e52..65593e658 100644
  
  if (CITRA_USE_PRECOMPILED_HEADERS)
 diff --git a/src/core/arm/fastinterp/fastinterp.cpp b/src/core/arm/fastinterp/fastinterp.cpp
-index cd24691b6..134eae27d 100644
+index cd24691b6..fdc676b26 100644
 --- a/src/core/arm/fastinterp/fastinterp.cpp
 +++ b/src/core/arm/fastinterp/fastinterp.cpp
 @@ -4,12 +4,17 @@
@@ -325,7 +325,7 @@ index cd24691b6..134eae27d 100644
  
      // Run until the timer slice is exhausted, flushing ticks to the timer per block so the
      // downcount stays live. This mirrors Dynarmic (which flushes incrementally via its
-@@ -94,9 +152,29 @@ void ARM_FastInterp::Run() {
+@@ -94,9 +152,38 @@ void ARM_FastInterp::Run() {
          }
          if (!cache_hit) {
              DecodeBlockInto(block, pc);
@@ -333,9 +333,9 @@ index cd24691b6..134eae27d 100644
 +            // A compiled block that was evicted earlier: reuse its function if the code
 +            // bytes are unchanged
 +            if (WasmJit::g_mode && WasmJit::Stashed(pc, block->IsThumb())) {
-+                const u32 sum = CodeSum(state_.page_pointers, block->start_pc, block->end_pc);
-+                block->jit_fn = WasmJit::Unstash(pc, block->IsThumb(), block->end_pc, sum);
-+                block->jit_sum = sum;
++                block->jit_fn = WasmJit::Unstash(pc, block->IsThumb(), block->end_pc,
++                                                 [this](u32 fn) { return RegionSum(fn); });
++                SetJitExtent(block);
 +            }
          }
  
@@ -343,20 +343,29 @@ index cd24691b6..134eae27d 100644
 +        u64 executed;
 +        if (block->jit_fn > 1) {
 +            executed = RunCompiled(block);
++            WasmJit::g_ticks_compiled += executed;
 +        } else if (block->jit_fn == 0 && WasmJit::g_mode &&
 +                   block->exec_count >= WasmJit::COMPILE_THRESHOLD && block->IsHot()) {
 +            // Hot block reached the compile threshold (after ReoptimizeHotBlock ran at
 +            // HOT_BLOCK_THRESHOLD): compile it once; 1 marks blocks that stay interpreted
-+            block->jit_fn = WasmJit::Compile(*block, WasmJit::g_mode == 2);
-+            block->jit_sum = CodeSum(state_.page_pointers, block->start_pc, block->end_pc);
++            // Region members: decoded ARM blocks that have run a few times
++            block->jit_fn = WasmJit::Compile(*block, WasmJit::g_mode == 2,
++                                             [this](u32 target) -> const BasicBlock* {
++                                                 BasicBlock* member = cache_.Lookup(target);
++                                                 return member && member->exec_count >= 16
++                                                            ? member
++                                                            : nullptr;
++                                             });
++            SetJitExtent(block);
 +            executed = block->jit_fn > 1 ? RunCompiled(block) : ExecuteBlock(block);
 +        } else {
 +            executed = ExecuteBlock(block);
++            WasmJit::g_ticks_interp += executed;
 +        }
  
          if (executed == 0 && !halted_ && state_.PC() == pc &&
              block->instructions[0].opcode == Opcode::Invalid) {
-@@ -131,6 +209,7 @@ void ARM_FastInterp::Step() {
+@@ -131,6 +218,7 @@ void ARM_FastInterp::Step() {
          // Create a single-instruction block for stepping
          bool was_hit;
          block = cache_.LookupOrAllocate(pc, was_hit);
@@ -364,7 +373,7 @@ index cd24691b6..134eae27d 100644
          block->inst_count = 0;
  
          u32 inst = ReadMemory32(pc);
-@@ -159,6 +238,7 @@ void ARM_FastInterp::Step() {
+@@ -159,6 +247,7 @@ void ARM_FastInterp::Step() {
          term.cond = 0xE;
          block->inst_count = slot + 1;
          block->end_pc = pc + 4;
@@ -372,7 +381,7 @@ index cd24691b6..134eae27d 100644
      }
  
      u64 executed = ExecuteBlock(block);
-@@ -542,6 +622,15 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+@@ -542,6 +631,15 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
      constexpr u32 MAX_CHAINS = 16;
      u32 chain_count = 0;
  
@@ -388,7 +397,7 @@ index cd24691b6..134eae27d 100644
      // PC lives in this local (register-allocated); state_.regs[15] is not kept
      // current inside a block. That's safe because decode guarantees no handler
      // reads regs[15] as a source operand (such reads are folded to constants at
-@@ -558,6 +647,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+@@ -558,6 +656,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
  #define DISPATCH()                                                                                 \
      do {                                                                                           \
          ++inst;                                                                                    \
@@ -396,7 +405,7 @@ index cd24691b6..134eae27d 100644
          goto* dispatch_table[static_cast<size_t>(inst->opcode)];                                   \
      } while (0)
  
-@@ -790,11 +880,11 @@ chain:
+@@ -790,11 +889,11 @@ chain:
      SYNC_PC();
  
      // Try to chain to the next block instead of returning to Run()
@@ -410,7 +419,7 @@ index cd24691b6..134eae27d 100644
              chain_count++;
              block->exec_count++;
              inst = block->instructions.data();
-@@ -806,7 +896,8 @@ chain:
+@@ -806,7 +905,8 @@ chain:
  
          // Fast path: use cached chain target if it matches
          BasicBlock* next = block->chain_target;
@@ -420,7 +429,7 @@ index cd24691b6..134eae27d 100644
              chain_count++;
              block->exec_count++;
              block = next;
-@@ -820,7 +911,7 @@ chain:
+@@ -820,7 +920,7 @@ chain:
          // Slow path: look up next block
          // Only cache if we don't already have a chain_target (don't thrash on alternating branches)
          next = cache_.Lookup(next_pc);
@@ -429,13 +438,32 @@ index cd24691b6..134eae27d 100644
              if (!block->chain_target) {
                  block->chain_target = next; // Cache for next time
              }
-@@ -866,6 +957,130 @@ done:
+@@ -866,6 +966,153 @@ done:
      return executed;
  }
  
 +// ============================================================================
 +// Compiled blocks (fastinterp_wasmjit.h)
 +// ============================================================================
++
++u32 ARM_FastInterp::RegionSum(u32 fn) const {
++    u32 sum = 0;
++    for (const auto& [start, end] : WasmJit::Ranges(fn))
++        sum = sum * 31 + CodeSum(state_.page_pointers, start, end);
++    return sum;
++}
++
++void ARM_FastInterp::SetJitExtent(BasicBlock* block) const {
++    if (block->jit_fn <= 1)
++        return;
++    block->jit_sum = RegionSum(block->jit_fn);
++    block->jit_lo = block->start_pc;
++    block->jit_hi = block->end_pc;
++    for (const auto& [start, end] : WasmJit::Ranges(block->jit_fn)) {
++        block->jit_lo = std::min(block->jit_lo, start);
++        block->jit_hi = std::max(block->jit_hi, end);
++    }
++}
 +
 +u64 ARM_FastInterp::RunCompiled(BasicBlock* block) {
 +    // Compiled code reads and writes the packed flags only
@@ -454,6 +482,7 @@ index cd24691b6..134eae27d 100644
 +        state_.jit_budget = static_cast<s32>(std::clamp<s64>(
 +            downcount - static_cast<s64>(ticks), 0, std::numeric_limits<s32>::max()));
 +        ticks += fn(&state_);
++        WasmJit::g_calls++;
 +        if (chain + 1 >= MAX_CHAINS || WasmJit::g_mode == 4 || // 4: diagnostic, no chaining
 +            static_cast<s64>(ticks) >= downcount) {
 +            break;
@@ -517,6 +546,9 @@ index cd24691b6..134eae27d 100644
 +            diff += fmt::format(" s{} {:08X}/{:08X}", i, jit.vfp_regs[i], state_.vfp_regs[i]);
 +        }
 +    }
++    if (jit.cpsr_other != state_.cpsr_other) {
++        diff += fmt::format(" cpsr {:08X}/{:08X}", jit.cpsr_other, state_.cpsr_other);
++    }
 +    if (jit.fpscr != state_.fpscr) {
 +        diff += fmt::format(" fpscr {:08X}/{:08X}", jit.fpscr, state_.fpscr);
 +    }
@@ -560,7 +592,7 @@ index cd24691b6..134eae27d 100644
  // ============================================================================
  // Condition Check
  // ============================================================================
-@@ -1007,6 +1222,9 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
+@@ -1007,6 +1254,9 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
  // ============================================================================
  
  void ARM_FastInterp::ClearInstructionCache() {
@@ -570,7 +602,7 @@ index cd24691b6..134eae27d 100644
      cache_.Clear();
  }
  
-@@ -1031,7 +1249,10 @@ void ARM_FastInterp::SetPageTable(const std::shared_ptr<Memory::PageTable>& page
+@@ -1031,7 +1281,10 @@ void ARM_FastInterp::SetPageTable(const std::shared_ptr<Memory::PageTable>& page
      } else {
          state_.page_pointers = empty_page_table; // Never null
      }
@@ -583,21 +615,23 @@ index cd24691b6..134eae27d 100644
  
  std::shared_ptr<Memory::PageTable> ARM_FastInterp::GetPageTable() const {
 diff --git a/src/core/arm/fastinterp/fastinterp.h b/src/core/arm/fastinterp/fastinterp.h
-index bb1d46451..ae542b809 100644
+index bb1d46451..6e5bfa0c3 100644
 --- a/src/core/arm/fastinterp/fastinterp.h
 +++ b/src/core/arm/fastinterp/fastinterp.h
-@@ -67,6 +67,10 @@ private:
+@@ -67,6 +67,12 @@ private:
      /// Execute a single basic block, returns number of instructions executed
      u64 ExecuteBlock(BasicBlock* block);
  
 +    /// Run a block compiled to WebAssembly (fastinterp_wasmjit.h); returns ticks
 +    u64 RunCompiled(BasicBlock* block);
++    u32 RegionSum(u32 fn) const;
++    void SetJitExtent(BasicBlock* block) const;
 +    u64 VerifyCompiled(BasicBlock* block, u32 (*fn)(InterpreterState*));
 +
      /// Decode a basic block into a pre-allocated block
      void DecodeBlockInto(BasicBlock* block, u32 pc);
  
-@@ -135,6 +139,9 @@ private:
+@@ -135,6 +141,9 @@ private:
  
      bool halted_{false};
  
@@ -608,7 +642,7 @@ index bb1d46451..ae542b809 100644
  
      // Flag to disable hot block reoptimization (for benchmarking)
 diff --git a/src/core/arm/fastinterp/fastinterp_cache.h b/src/core/arm/fastinterp/fastinterp_cache.h
-index de26f9056..88ebe341f 100644
+index de26f9056..5c2a86746 100644
 --- a/src/core/arm/fastinterp/fastinterp_cache.h
 +++ b/src/core/arm/fastinterp/fastinterp_cache.h
 @@ -42,8 +42,22 @@ public:
@@ -634,7 +668,7 @@ index de26f9056..88ebe341f 100644
      }
  
      /// Invalidate cache entries whose decoded range intersects [start_addr, start_addr+length)
-@@ -52,7 +66,23 @@ public:
+@@ -52,15 +66,47 @@ public:
          // range: walk every entry and match on the block's own address range.
          // inst_count is zeroed so surviving pointers to the entry (chain
          // targets) fizzle instead of executing the stale decode.
@@ -658,7 +692,14 @@ index de26f9056..88ebe341f 100644
          for (size_t i = 0; i < CACHE_SIZE; ++i) {
              if (tags_[i] == INVALID_TAG) {
                  continue;
-@@ -61,6 +91,16 @@ public:
+             }
++            BasicBlock& block = blocks_[i];
++            if (block.jit_fn > 1 && block.jit_lo < end_addr && block.jit_hi > start_addr) {
++                // The block's compiled function includes code from the range
++                WasmJit::g_free_reason = 1;
++                block.ReleaseJit();
++            }
+             if (blocks_[i].start_pc < end_addr && blocks_[i].end_pc > start_addr) {
                  tags_[i] = INVALID_TAG;
                  blocks_[i].inst_count = 0;
                  blocks_[i].chain_target = nullptr;
@@ -675,7 +716,7 @@ index de26f9056..88ebe341f 100644
              }
          }
      }
-@@ -96,6 +136,11 @@ public:
+@@ -96,6 +142,11 @@ public:
          u32 victim_way = GetLRUVictim(set_idx);
          BasicBlock& block = blocks_[base + victim_way];
  
@@ -687,7 +728,7 @@ index de26f9056..88ebe341f 100644
          tags_[base + victim_way] = pc;
          block.start_pc = pc;
          block.end_pc = pc;
-@@ -103,6 +148,8 @@ public:
+@@ -103,6 +154,8 @@ public:
          block.exec_count = 0;
          block.flags = 0;
          block.chain_target = nullptr;
@@ -696,7 +737,7 @@ index de26f9056..88ebe341f 100644
  
          UpdateLRU(set_idx, victim_way);
          return &block;
-@@ -149,6 +196,11 @@ private:
+@@ -149,6 +202,11 @@ private:
      std::array<u32, CACHE_SIZE> tags_;
      std::array<BasicBlock, CACHE_SIZE> blocks_;
      std::array<u8, CACHE_SETS> lru_state_;
@@ -722,7 +763,7 @@ index 6804f0002..c0d05bee0 100644
      block->inst_count = 0; // Reset before decoding (critical for re-decode on mode change)
      block->chain_target = nullptr;
 diff --git a/src/core/arm/fastinterp/fastinterp_types.h b/src/core/arm/fastinterp/fastinterp_types.h
-index 18a6de596..59726caf2 100644
+index 18a6de596..603617cd2 100644
 --- a/src/core/arm/fastinterp/fastinterp_types.h
 +++ b/src/core/arm/fastinterp/fastinterp_types.h
 @@ -594,6 +594,17 @@ constexpr u16 BLOCK_FLAG_REOPTIMIZED = 0x04; // Block has been reoptimized
@@ -743,21 +784,22 @@ index 18a6de596..59726caf2 100644
  /// Basic block of decoded instructions
  struct BasicBlock {
      u32 start_pc;   // Starting PC of this block
-@@ -609,6 +620,13 @@ struct BasicBlock {
+@@ -609,6 +620,14 @@ struct BasicBlock {
      // path and the other hot header fields share a cache line)
      BasicBlock* chain_target; // Next block for chaining
  
 +    // Web builds: table index of the compiled WebAssembly function
 +    // (fastinterp_wasmjit.h): 0 = not compiled, 1 = cannot be compiled
 +    u32 jit_fn{0};
-+    u32 jit_sum{0}; // checksum of the code bytes when compiled (for the evicted-block stash)
++    u32 jit_sum{0};
++    u32 jit_lo{0}, jit_hi{0}; // extent of the compiled function's code (all its blocks) // checksum of the code bytes when compiled (for the evicted-block stash)
 +    // Compiled-to-compiled chaining: the last two successor blocks
 +    BasicBlock* jit_next[2]{nullptr, nullptr};
 +
      // Decoded instructions (inline for cache locality)
      std::array<DecodedInst, MAX_BLOCK_SIZE> instructions;
  
-@@ -630,6 +648,13 @@ struct BasicBlock {
+@@ -630,6 +649,13 @@ struct BasicBlock {
      void SetReoptimized() {
          flags |= BLOCK_FLAG_REOPTIMIZED;
      }
@@ -771,7 +813,7 @@ index 18a6de596..59726caf2 100644
  };
  
  // ============================================================================
-@@ -703,6 +728,10 @@ struct InterpreterState {
+@@ -703,6 +729,10 @@ struct InterpreterState {
      u32 cp15_thread_uprw;
      u32 cp15_thread_uro;
  
@@ -784,10 +826,10 @@ index 18a6de596..59726caf2 100644
  
 diff --git a/src/core/arm/fastinterp/fastinterp_wasmjit.cpp b/src/core/arm/fastinterp/fastinterp_wasmjit.cpp
 new file mode 100644
-index 000000000..beed3f5b6
+index 000000000..9c6b0bb16
 --- /dev/null
 +++ b/src/core/arm/fastinterp/fastinterp_wasmjit.cpp
-@@ -0,0 +1,2209 @@
+@@ -0,0 +1,2373 @@
 +// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv2 or any later version
 +// Refer to the misc/licenses/gplv2.txt file included.
@@ -808,6 +850,7 @@ index 000000000..beed3f5b6
 +#include <cstdio>
 +#include <cstring>
 +#include <string>
++#include <functional>
 +#include <unordered_map>
 +#include <vector>
 +
@@ -836,6 +879,7 @@ index 000000000..beed3f5b6
 +    u64 freed = 0;
 +    u64 clears = 0;
 +    u64 pt_clears = 0;
++    u64 region_blocks = 0;
 +    u64 code_bytes = 0;
 +    double compile_ms = 0;
 +    std::array<u32, static_cast<size_t>(Opcode::OpcodeCount)> reject_ops{};
@@ -926,7 +970,7 @@ index 000000000..beed3f5b6
 +enum ValType : u8 { I32 = 0x7F, I64 = 0x7E, F32 = 0x7D, F64 = 0x7C };
 +
 +namespace Op {
-+constexpr u8 Unreachable = 0x00, Loop = 0x03, Br = 0x0C, BrIf = 0x0D, If = 0x04, Else = 0x05, End = 0x0B, Return = 0x0F, Call = 0x10,
++constexpr u8 Unreachable = 0x00, Block = 0x02, Loop = 0x03, Br = 0x0C, BrIf = 0x0D, BrTable = 0x0E, If = 0x04, Else = 0x05, End = 0x0B, Return = 0x0F, Call = 0x10,
 +             Drop = 0x1A, Select = 0x1B, LocalGet = 0x20, LocalSet = 0x21, LocalTee = 0x22,
 +             I32Load = 0x28, I64Load = 0x29, F32Load = 0x2A, F64Load = 0x2B, I32Load8U = 0x2D,
 +             I32Load16U = 0x2F, I32Store = 0x36, F32Store = 0x38, F64Store = 0x39,
@@ -1008,13 +1052,15 @@ index 000000000..beed3f5b6
 +constexpr u32 L_OPV = 27;   // shifter value
 +constexpr u32 L_OPC = 28;   // shifter carry
 +constexpr u32 L_T0 = 29;    // temps T0..T7 = 29..36
-+constexpr u32 L_TICKS = 37; // ticks of the self-loop iterations already run
-+constexpr u32 NUM_I32 = 37; // locals 1..37
-+constexpr u32 L_I64_0 = 38; // i64 temps 38..39
++constexpr u32 L_TICKS = 37;  // ticks of the region's blocks already run
++constexpr u32 L_IDX = 38;    // region block to run next (dispatch)
++constexpr u32 L_EXITPC = 39; // exit: next PC, bit 0 = thumb
++constexpr u32 NUM_I32 = 39;  // locals 1..39
++constexpr u32 L_I64_0 = 40;  // i64 temps 40..41
 +constexpr u32 NUM_I64 = 2;
-+constexpr u32 L_F32_0 = 40; // f32 temps 40..42
++constexpr u32 L_F32_0 = 42;  // f32 temps 42..44
 +constexpr u32 NUM_F32 = 3;
-+constexpr u32 L_F64_0 = 43; // f64 temps 43..45
++constexpr u32 L_F64_0 = 45;  // f64 temps 45..47
 +constexpr u32 NUM_F64 = 3;
 +
 +constexpr u32 OFF_REGS = offsetof(InterpreterState, regs);
@@ -1026,6 +1072,7 @@ index 000000000..beed3f5b6
 +constexpr u32 OFF_URO = offsetof(InterpreterState, cp15_thread_uro);
 +constexpr u32 OFF_THUMB = offsetof(InterpreterState, thumb_mode);
 +constexpr u32 OFF_BUDGET = offsetof(InterpreterState, jit_budget);
++constexpr u32 OFF_CPSR_OTHER = offsetof(InterpreterState, cpsr_other);
 +
 +enum class FlagKind { Packed, Sub, Add, Logic };
 +
@@ -1205,6 +1252,8 @@ index 000000000..beed3f5b6
 +    case Opcode::Rev:
 +    case Opcode::Rev16:
 +    case Opcode::Revsh:
++    case Opcode::Mrs:
++    case Opcode::Msr:
 +    case Opcode::Movt:
 +    case Opcode::Bfc:
 +    case Opcode::Bfi:
@@ -1258,7 +1307,13 @@ index 000000000..beed3f5b6
 +public:
 +    explicit Compiler(bool journal) : journal_(journal) {}
 +
-+    bool CompileBlock(const BasicBlock& block, Bytes& module);
++    /// Compiles region_[0] and the blocks its constant exits reach. With discover_
++    /// set, those blocks are added to region_ (through lookup_) as they are found.
++    bool CompileRegion(Bytes& module);
++
++    std::vector<const BasicBlock*> region_;
++    std::function<const BasicBlock*(u32)> lookup_;
++    bool discover_ = false;
 +
 +private:
 +    // --- raw emission ---
@@ -1375,7 +1430,15 @@ index 000000000..beed3f5b6
 +    bool nzcv_defined_ = false, nzcv_need_load_ = false, flags_written_ = false;
 +    FlagKind kind_ = FlagKind::Packed;
 +
-+    u32 start_pc_ = 0; // guest PC of the block's first instruction (self-loop target)
++    u32 cur_ = 0; // index in region_ of the block being compiled
++    int RegionIndex(u32 pc);
++    // Branch depths of the dispatch loop and the exit block from the current position
++    u32 LoopDepth() const {
++        return depth_ + static_cast<u32>(region_.size()) - 1 - cur_;
++    }
++    u32 ExitDepth() const {
++        return LoopDepth() + 1;
++    }
 +    u32 pc_ = 0;    // guest PC of the instruction being compiled
 +    u32 ticks_ = 0; // ticks of the instructions before it
 +};
@@ -1739,36 +1802,61 @@ index 000000000..beed3f5b6
 +    }
 +}
 +
++constexpr size_t MAX_REGION = 24;
++
++int Compiler::RegionIndex(u32 pc) {
++    for (size_t i = 0; i < region_.size(); i++) {
++        if (region_[i]->start_pc == pc)
++            return static_cast<int>(i);
++    }
++    if (!discover_ || region_.size() >= MAX_REGION || !lookup_)
++        return -1;
++    const BasicBlock* block = lookup_(pc);
++    if (!block || block->IsThumb() || block->inst_count == 0)
++        return -1;
++    for (u32 i = 0; i < block->inst_count; i++) {
++        if (!Supported(block->instructions[i]))
++            return -1;
++    }
++    region_.push_back(block);
++    return static_cast<int>(region_.size() - 1);
++}
++
 +void Compiler::ExitConst(u32 pc, u32 ticks, int thumb) {
-+    if (pc == start_pc_ && thumb <= 0) {
-+        // Branch back to the block's own start: loop inside the function while the
-+        // timer budget lasts. The loop head expects packed flags, so pack them on
-+        // that path only; the fall-through exit keeps the symbolic flags.
-+        get(L_TICKS), i32c(ticks), op(Op::I32Add);
-+        get(L_STATE), mem(Op::I32Load, 2, OFF_BUDGET), op(Op::I32LtS);
-+        op(Op::If), op(Op::BlockVoid);
-+        depth_++;
-+        const FlagKind saved_kind = kind_;
-+        Materialize();
-+        kind_ = saved_kind;
-+        get(L_TICKS), i32c(ticks), op(Op::I32Add), set(L_TICKS);
-+        op(Op::Br), c_.uleb(depth_); // the loop is the outermost label
-+        depth_--;
-+        op(Op::End);
++    if (thumb <= 0) {
++        const int next = RegionIndex(pc);
++        if (next >= 0) {
++            // A block of this region: continue there while the timer budget lasts.
++            // Blocks start with packed flags, so pack them on that path only.
++            get(L_TICKS), i32c(ticks), op(Op::I32Add);
++            get(L_STATE), mem(Op::I32Load, 2, OFF_BUDGET), op(Op::I32LtS);
++            op(Op::If), op(Op::BlockVoid);
++            depth_++;
++            const FlagKind saved_kind = kind_;
++            Materialize();
++            kind_ = saved_kind;
++            get(L_TICKS), i32c(ticks), op(Op::I32Add), set(L_TICKS);
++            i32c(static_cast<u32>(next)), set(L_IDX);
++            op(Op::Br), c_.uleb(LoopDepth());
++            depth_--;
++            op(Op::End);
++        }
 +    }
-+    ExitStores();
-+    get(L_STATE), i32c(pc), mem(Op::I32Store, 2, OFF_REGS + 15 * 4);
-+    if (thumb >= 0) {
-+        get(L_STATE), i32c(thumb), mem(Op::I32Store8, 0, OFF_THUMB);
-+    }
-+    get(L_TICKS), i32c(ticks), op(Op::I32Add), op(Op::Return);
++    const FlagKind saved_kind = kind_;
++    Materialize();
++    kind_ = saved_kind;
++    get(L_TICKS), i32c(ticks), op(Op::I32Add), set(L_TICKS);
++    i32c(pc | (thumb > 0 ? 1u : 0u)), set(L_EXITPC);
++    op(Op::Br), c_.uleb(ExitDepth());
 +}
 +
 +void Compiler::ExitDynamic(u32 value_local, u32 ticks) {
-+    ExitStores();
-+    get(L_STATE), get(value_local), i32c(~1u), op(Op::I32And), mem(Op::I32Store, 2, OFF_REGS + 15 * 4);
-+    get(L_STATE), get(value_local), i32c(1), op(Op::I32And), mem(Op::I32Store8, 0, OFF_THUMB);
-+    get(L_TICKS), i32c(ticks), op(Op::I32Add), op(Op::Return);
++    const FlagKind saved_kind = kind_;
++    Materialize();
++    kind_ = saved_kind;
++    get(L_TICKS), i32c(ticks), op(Op::I32Add), set(L_TICKS);
++    get(value_local), set(L_EXITPC);
++    op(Op::Br), c_.uleb(ExitDepth());
 +}
 +
 +// Register/immediate-offset loads and stores with addressing modes (Ldr, LdrB,
@@ -2566,6 +2654,49 @@ index 000000000..beed3f5b6
 +        return true;
 +
 +    // ---------------- Misc ----------------
++    case Opcode::Mrs: {
++        // CPSR = flags | the other bits (T is 0: compiled blocks are ARM)
++        BeginCond(in, false);
++        PushPacked();
++        get(L_STATE), mem(Op::I32Load, 2, OFF_CPSR_OTHER), i32c(0x0FFFFFDFu), op(Op::I32And);
++        op(Op::I32Or);
++        setR(in.rd);
++        EndCond(in);
++        break;
++    }
++    case Opcode::Msr: {
++        u32 mask = 0;
++        if (in.dp.flags & 0x01)
++            mask |= 0x000000FF;
++        if (in.dp.flags & 0x02)
++            mask |= 0x0000FF00;
++        if (in.dp.flags & 0x04)
++            mask |= 0x00FF0000;
++        if (in.dp.flags & 0x08)
++            mask |= 0xFF000000;
++        const u32 flag_mask = mask & 0xF0000000u, other_mask = mask & 0x0FFFFFFFu;
++        BeginCond(in, flag_mask != 0);
++        if (in.dp.rm != 0xFF)
++            getR(in.dp.rm);
++        else
++            i32c(in.dp.imm);
++        set(L_T0);
++        if (other_mask) {
++            get(L_STATE);
++            get(L_STATE), mem(Op::I32Load, 2, OFF_CPSR_OTHER), i32c(~other_mask), op(Op::I32And);
++            get(L_T0), i32c(other_mask), op(Op::I32And), op(Op::I32Or);
++            mem(Op::I32Store, 2, OFF_CPSR_OTHER);
++        }
++        if (flag_mask) {
++            Materialize();
++            getNZCV(), i32c(~flag_mask), op(Op::I32And);
++            get(L_T0), i32c(flag_mask), op(Op::I32And), op(Op::I32Or);
++            setNZCV();
++            flags_written_ = true;
++        }
++        EndCond(in);
++        break;
++    }
 +    case Opcode::Clz:
 +    case Opcode::Sxtb:
 +    case Opcode::Sxth:
@@ -2719,24 +2850,57 @@ index 000000000..beed3f5b6
 +    return true;
 +}
 +
-+bool Compiler::CompileBlock(const BasicBlock& block, Bytes& module) {
-+    pc_ = block.start_pc;
-+    start_pc_ = block.start_pc;
-+    ticks_ = 0;
-+    // The body sits in a loop: self-branches continue it (ExitConst)
++bool Compiler::CompileRegion(Bytes& module) {
++    // block $exit { loop $dispatch { block*n { br_table L_IDX } code 0 } code 1 ... } }
++    // common exit: store registers, flags and PC; return ticks
++    const u32 n = discover_ ? 1 : static_cast<u32>(region_.size());
++    op(Op::Block), op(Op::BlockVoid);
 +    op(Op::Loop), op(Op::BlockVoid);
-+    // Instructions plus the EndBlock terminator
-+    for (u32 i = 0; i <= block.inst_count; i++) {
-+        const DecodedInst& in = block.instructions[i];
-+        if (!EmitInst(in))
-+            return false;
-+        if (in.opcode == Opcode::EndBlock)
-+            break;
++    for (u32 i = 0; i < n; i++)
++        op(Op::Block), op(Op::BlockVoid);
++    get(L_IDX);
++    op(Op::BrTable), c_.uleb(n);
++    for (u32 i = 0; i < n; i++)
++        c_.uleb(i);
++    c_.uleb(0);
++    op(Op::End);
++    for (cur_ = 0; cur_ < region_.size(); cur_++) {
++        const BasicBlock& block = *region_[cur_];
++        pc_ = block.start_pc;
++        ticks_ = 0;
++        // Any block may run first: nothing is known at its start
++        defined_ = 0;
++        nzcv_defined_ = false;
++        kind_ = FlagKind::Packed;
++        // Instructions plus the EndBlock terminator
++        for (u32 i = 0; i <= block.inst_count; i++) {
++            const DecodedInst& in = block.instructions[i];
++            if (!EmitInst(in))
++                return false;
++            if (in.opcode == Opcode::EndBlock)
++                break;
++        }
++        if (cur_ + 1 < region_.size() || discover_)
++            op(Op::End); // closes the block whose end starts the next block's code
 +    }
-+    op(Op::Unreachable);
++    if (discover_)
++        return true;
 +    op(Op::End); // loop
 +    op(Op::Unreachable);
++    op(Op::End); // exit block
++    // Common exit. Every path packed its flags.
++    kind_ = FlagKind::Packed;
++    ExitStores();
++    get(L_STATE), get(L_EXITPC), i32c(~1u), op(Op::I32And), mem(Op::I32Store, 2, OFF_REGS + 15 * 4);
++    get(L_STATE), get(L_EXITPC), i32c(1), op(Op::I32And), mem(Op::I32Store8, 0, OFF_THUMB);
++    get(L_TICKS), op(Op::Return);
 +    op(Op::End);
++
++    // Exits store every register some block writes: load them all, so an exit
++    // taken before the writing block ran stores the unchanged value
++    need_load_ |= written_;
++    if (flags_written_)
++        nzcv_need_load_ = true;
 +
 +    // Prologue: page table pointer, the registers and flags the body needs
 +    Bytes pro;
@@ -2806,9 +2970,15 @@ index 000000000..beed3f5b6
 +u32 g_free_reason = 0;
 +std::array<u64, 4> g_free_by_reason{};
 +
++u64 g_ticks_compiled = 0, g_ticks_interp = 0, g_calls = 0;
++
++// Code ranges of each compiled function (Ranges)
++std::unordered_map<u32, std::vector<std::pair<u32, u32>>> g_ranges;
++
 +void Free(u32 fn) {
 +    g_stats.freed++;
 +    g_free_by_reason[g_free_reason & 3]++;
++    g_ranges.erase(fn);
 +#ifdef __EMSCRIPTEN__
 +    gb3ds_jit_free(static_cast<int>(fn));
 +#endif
@@ -2819,6 +2989,7 @@ index 000000000..beed3f5b6
 +    u32 end_pc;
 +    u32 sum;
 +    u32 fn;
++    u32 lo, hi; // extent of the function's code ranges
 +};
 +std::unordered_map<u64, StashEntry> g_stash;
 +constexpr size_t STASH_LIMIT = 32768;
@@ -2837,10 +3008,16 @@ index 000000000..beed3f5b6
 +        }
 +        g_stash.clear();
 +    }
-+    auto [it, inserted] = g_stash.try_emplace(StashKey(pc, thumb), StashEntry{end_pc, sum, fn});
++    u32 lo = pc, hi = end_pc;
++    for (const auto& [start, end] : Ranges(fn)) {
++        lo = std::min(lo, start);
++        hi = std::max(hi, end);
++    }
++    const StashEntry entry{end_pc, sum, fn, lo, hi};
++    auto [it, inserted] = g_stash.try_emplace(StashKey(pc, thumb), entry);
 +    if (!inserted) {
 +        Free(it->second.fn);
-+        it->second = StashEntry{end_pc, sum, fn};
++        it->second = entry;
 +    }
 +}
 +
@@ -2848,14 +3025,14 @@ index 000000000..beed3f5b6
 +    return !g_stash.empty() && g_stash.count(StashKey(pc, thumb));
 +}
 +
-+u32 Unstash(u32 pc, bool thumb, u32 end_pc, u32 sum) {
++u32 Unstash(u32 pc, bool thumb, u32 end_pc, const std::function<u32(u32)>& sum_of) {
 +    auto it = g_stash.find(StashKey(pc, thumb));
 +    if (it == g_stash.end()) {
 +        return 0;
 +    }
 +    const StashEntry entry = it->second;
 +    g_stash.erase(it);
-+    if (entry.end_pc != end_pc || entry.sum != sum) {
++    if (entry.end_pc != end_pc || sum_of(entry.fn) != entry.sum) {
 +        g_free_reason = 2;
 +        Free(entry.fn);
 +        return 0;
@@ -2875,8 +3052,7 @@ index 000000000..beed3f5b6
 +void StashInvalidate(u32 start, u64 end) {
 +    g_free_reason = 1;
 +    for (auto it = g_stash.begin(); it != g_stash.end();) {
-+        const u32 pc = static_cast<u32>(it->first);
-+        if (pc < end && it->second.end_pc > start) {
++        if (it->second.lo < end && it->second.hi > start) {
 +            Free(it->second.fn);
 +            it = g_stash.erase(it);
 +        } else {
@@ -2885,7 +3061,14 @@ index 000000000..beed3f5b6
 +    }
 +}
 +
-+u32 Compile(const BasicBlock& block, bool journal) {
++const std::vector<std::pair<u32, u32>>& Ranges(u32 fn) {
++    static const std::vector<std::pair<u32, u32>> none;
++    auto it = g_ranges.find(fn);
++    return it == g_ranges.end() ? none : it->second;
++}
++
++u32 Compile(const BasicBlock& block, bool journal,
++            const std::function<const BasicBlock*(u32)>& lookup) {
 +#ifdef __EMSCRIPTEN__
 +    if (block.IsThumb()) {
 +        g_stats.rejected++;
@@ -2900,9 +3083,21 @@ index 000000000..beed3f5b6
 +    }
 +    const double t0 = emscripten_get_now();
 +    // Diagnostic mode 3: all stores through the helpers (no inline fast path)
-+    Compiler compiler(journal || g_mode == 3);
++    // First pass finds the region's blocks, the second compiles them
++    const bool inline_off = journal || g_mode == 3;
++    Compiler finder(inline_off);
++    finder.region_ = {&block};
++    finder.lookup_ = lookup;
++    finder.discover_ = true;
++    Bytes scratch;
++    if (!finder.CompileRegion(scratch)) {
++        g_stats.rejected++;
++        return 1;
++    }
++    Compiler compiler(inline_off);
++    compiler.region_ = finder.region_;
 +    Bytes module;
-+    if (!compiler.CompileBlock(block, module)) {
++    if (!compiler.CompileRegion(module)) {
 +        g_stats.rejected++;
 +        return 1;
 +    }
@@ -2918,7 +3113,12 @@ index 000000000..beed3f5b6
 +        return 1;
 +    }
 +    g_stats.compiled++;
++    g_stats.region_blocks += compiler.region_.size();
 +    g_stats.code_bytes += module.d.size();
++    auto& ranges = g_ranges[static_cast<u32>(idx)];
++    ranges.clear();
++    for (const BasicBlock* member : compiler.region_)
++        ranges.emplace_back(member->start_pc, member->end_pc);
 +    return static_cast<u32>(idx);
 +#else
 +    (void)block;
@@ -2987,7 +3187,13 @@ index 000000000..beed3f5b6
 +    line += fmt::format(" (evicted {}, invalidated {}, re-decoded {}, cleared {})",
 +                        g_free_by_reason[0], g_free_by_reason[1], g_free_by_reason[2],
 +                        g_free_by_reason[3]);
-+    line += fmt::format(", stash {} kept / {} reused", g_stash.size(), g_reused);
++    const u64 all_ticks = g_ticks_compiled + g_ticks_interp;
++    line += fmt::format(", {:.1f}% of ticks compiled, {:.1f} ticks per call",
++                        all_ticks ? 100.0 * g_ticks_compiled / all_ticks : 0.0,
++                        g_calls ? double(g_ticks_compiled) / g_calls : 0.0);
++    line += fmt::format(", stash {} kept / {} reused, {:.1f} blocks per function", g_stash.size(),
++                        g_reused,
++                        g_stats.compiled ? double(g_stats.region_blocks) / g_stats.compiled : 0.0);
 +    line += "; rejected by op:";
 +    for (const auto& [n, op] : top) {
 +        line += fmt::format(" {}={}", op, n);
@@ -2999,10 +3205,10 @@ index 000000000..beed3f5b6
 +} // namespace Core::FastInterp::WasmJit
 diff --git a/src/core/arm/fastinterp/fastinterp_wasmjit.h b/src/core/arm/fastinterp/fastinterp_wasmjit.h
 new file mode 100644
-index 000000000..57898e951
+index 000000000..904de7ada
 --- /dev/null
 +++ b/src/core/arm/fastinterp/fastinterp_wasmjit.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,82 @@
 +// Copyright 2026 Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv2 or any later version
 +// Refer to the misc/licenses/gplv2.txt file included.
@@ -3023,6 +3229,8 @@ index 000000000..57898e951
 +
 +#pragma once
 +
++#include <functional>
++#include <utility>
 +#include <vector>
 +#include "common/common_types.h"
 +#include "core/arm/fastinterp/fastinterp_types.h"
@@ -3049,7 +3257,15 @@ index 000000000..57898e951
 +/// Compile an ARM-mode block. Returns the table index of the compiled function
 +/// (> 1), or 1 if the block cannot be compiled. With journal set, every guest
 +/// store goes through the journaling helper (verify mode).
-+u32 Compile(const BasicBlock& block, bool journal);
++/// Compiles block and the warm blocks its constant exits reach (lookup gives a decoded
++/// block for a PC, or null) into one function. Returns 1 if it cannot be compiled.
++u32 Compile(const BasicBlock& block, bool journal,
++            const std::function<const BasicBlock*(u32)>& lookup);
++/// Code ranges [start, end) a compiled function was built from
++const std::vector<std::pair<u32, u32>>& Ranges(u32 fn);
++/// Takes the stashed function for pc if the block still ends at end_pc; sum_of computes
++/// the checksum of a function's code ranges, compared with the one taken at compile time
++u32 Unstash(u32 pc, bool thumb, u32 end_pc, const std::function<u32(u32)>& sum_of);
 +
 +/// Store journal for verify mode
 +struct JournalEntry {
@@ -3068,10 +3284,11 @@ index 000000000..57898e951
 +void MaybePrintStats();
 +void CountMismatch();
 +void CountClear(bool page_table_switch);
++/// Statistics: guest ticks run compiled / interpreted, compiled calls
++extern u64 g_ticks_compiled, g_ticks_interp, g_calls;
 +/// Evicted-block stash: true if a compiled function is kept for pc
 +bool Stashed(u32 pc, bool thumb);
 +/// Takes the stashed function for pc if the block still has the same extent and code
-+u32 Unstash(u32 pc, bool thumb, u32 end_pc, u32 sum);
 +
 +} // namespace Core::FastInterp::WasmJit
 diff --git a/src/video_core/gpu.cpp b/src/video_core/gpu.cpp
