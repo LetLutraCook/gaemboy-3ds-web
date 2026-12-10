@@ -143,3 +143,5 @@ New 3DS skin, status pill, audio on slow devices:
   game shader links run at once (--max-links, ?links=N). After a context loss the worker saves the state
   (no downloads from the lost context) and the page starts a new emulator that continues from it, also
   after a reload. Test scripts: fresh-edge.ps1 -Brave, play-poke.sh, poke-town.sh, kill-gpu.sh.
+- 2026-12-10 v35. Multiplayer: "Play nearby" finds players on the same network without a room code
+  (Lobby in gaemboy3ds-room.js, Nearby in gaemboy3ds-net.js, /nearby in server/server.mjs).

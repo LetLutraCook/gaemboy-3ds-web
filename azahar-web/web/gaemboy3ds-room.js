@@ -38,7 +38,7 @@ export function randomCode(length = 6) {
   return code;
 }
 export const cleanCode = (text) => String(text || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
-const cleanName = (text) => String(text || '').replace(/[\p{C}]/gu, '').trim().slice(0, 20);
+const cleanName = (text, length = 20) => String(text || '').replace(/[\p{C}]/gu, '').trim().slice(0, length);
 
 const macKey = (bytes, at = 0) => {
   let key = '';
@@ -185,3 +185,104 @@ export class Room {
     this.members.clear();
   }
 }
+
+// The players on one network who chose "Play nearby": it lists them to each other and passes on
+// "may I join you?" and the answer, which carries the code of the room to meet in. Like Room, it
+// runs in one player's browser (GitHub Pages) or in the server. Messages are JSON objects:
+//   to it:   me {name, game, players}, ask {to}, cancel {to}, answer {to, ok, code}
+//   from it: list {you, players: [{id, name, game, players}]}, ask / cancel {from}, answer {from, ok, code}
+export const MAX_LOBBY_MESSAGE = 1024;
+const MAX_LOBBY = 16;
+const LOBBY_SILENCE_MS = 25000; // everyone says "me" every few seconds
+export class Lobby {
+  constructor({ onEmpty } = {}) {
+    this.members = new Map(); // id -> member
+    this.onEmpty = onEmpty;
+  }
+
+  // peer: { send(message), close() }. Returns { receive(message), close() }.
+  connect(peer) {
+    const member = { id: randomCode(10), peer, name: '', game: '', players: 0, listed: false,
+      asked: new Set(), seen: Date.now(), second: 0, messages: 0 };
+    if (this.members.size >= MAX_LOBBY) {
+      setTimeout(() => peer.close());
+      return { receive() {}, close() {} };
+    }
+    this.members.set(member.id, member);
+    return { receive: (message) => this.#receive(member, message), close: () => this.#remove(member) };
+  }
+
+  #receive(member, message) {
+    if (!this.members.has(member.id) || !message || typeof message !== 'object') return;
+    member.seen = Date.now();
+    const second = Math.floor(member.seen / 1000);
+    if (second !== member.second) { member.second = second; member.messages = 0; }
+    if (++member.messages > 20) { this.#remove(member); member.peer.close(); return; }
+    if (message.t === 'me') {
+      const before = JSON.stringify(this.#card(member));
+      member.name = cleanName(message.name) || 'Player';
+      member.game = cleanName(message.game, 40);
+      member.players = Math.min(MAX_MEMBERS, Math.max(0, Math.floor(Number(message.players)) || 0));
+      if (!member.listed || JSON.stringify(this.#card(member)) !== before) {
+        member.listed = true;
+        this.#announce();
+      }
+      return;
+    }
+    const other = this.members.get(message.to);
+    if (!member.listed || !other?.listed || other === member) return;
+    if (message.t === 'ask') {
+      member.asked.add(other.id);
+      other.peer.send({ t: 'ask', from: member.id });
+    } else if (message.t === 'cancel') {
+      if (member.asked.delete(other.id)) other.peer.send({ t: 'cancel', from: member.id });
+    } else if (message.t === 'answer' && other.asked.delete(member.id)) { // only to who asked
+      const code = cleanCode(message.code);
+      const ok = message.ok === true && code.length >= 4;
+      other.peer.send({ t: 'answer', from: member.id, ok, code: ok ? code : '' });
+    }
+  }
+
+  #card({ id, name, game, players }) { return { id, name, game, players }; }
+
+  #announce() {
+    const listed = [...this.members.values()].filter((member) => member.listed);
+    for (const member of listed) {
+      member.peer.send({ t: 'list', you: member.id,
+        players: listed.filter((other) => other !== member).map((other) => this.#card(other)) });
+    }
+  }
+
+  #remove(member) {
+    if (!this.members.delete(member.id)) return;
+    for (const other of this.members.values()) other.asked.delete(member.id);
+    this.#announce();
+    if (!this.members.size) this.onEmpty?.();
+  }
+
+  // Members whose connection died without saying so.
+  prune(now = Date.now()) {
+    for (const member of [...this.members.values()]) {
+      if (now - member.seen > LOBBY_SILENCE_MS) { this.#remove(member); member.peer.close(); }
+    }
+  }
+}
+
+// What devices behind the same router have in common: the IPv4 address, or the first half of an
+// IPv6 address (the second half is the device). Null if it says nothing, e.g. a hidden address.
+export function networkOf(address) {
+  let text = String(address || '').toLowerCase().replace(/^::ffff:(?=\d+\.)/, '').replace(/%.*$/, '');
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(text)) return text;
+  if (!/^[0-9a-f:]+$/.test(text) || !text.includes(':')) return null;
+  const [head, tail] = text.split('::');
+  const left = head ? head.split(':') : [];
+  const right = tail ? tail.split(':') : [];
+  if (text.includes('::')) while (left.length + right.length < 8) left.push('0');
+  const parts = [...left, ...right];
+  return parts.length === 8 ? parts.slice(0, 4).map((part) => parseInt(part, 16).toString(16)).join(':') : null;
+}
+export const isPrivateAddress = (address) => {
+  const text = String(address || '').toLowerCase().replace(/^::ffff:(?=\d+\.)/, '');
+  return /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(text) ||
+    /^(::1$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(text);
+};

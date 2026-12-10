@@ -2,7 +2,8 @@
 //   npm install && node server.mjs [site folder]
 // Environment: PORT (8080), HOST (127.0.0.1; use 0.0.0.0 in a container), ORIGINS (comma-separated
 // page origins allowed to use the rooms; default: only pages served under the same host name),
-// MAX_ROOMS (500), TRUST_PROXY=1 to count connections per X-Forwarded-For address.
+// MAX_ROOMS (500), TRUST_PROXY=1 to take the players' addresses from X-Forwarded-For (connection limit,
+// and "Play nearby", which lists players on the same network to each other).
 // Browsers need HTTPS for this page: put it behind a reverse proxy that has the certificate.
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -27,7 +28,7 @@ if (!existsSync(roomFile)) {
   console.error(`no emulator build in ${SITE}`);
   process.exit(1);
 }
-const { MAX_FRAME, Room, T, cleanCode, encode, randomCode } = await import(pathToFileURL(roomFile));
+const { Lobby, MAX_FRAME, MAX_LOBBY_MESSAGE, Room, T, cleanCode, encode, isPrivateAddress, networkOf, randomCode } = await import(pathToFileURL(roomFile));
 
 // ---------------------------------------------------------------- files
 const TYPES = {
@@ -113,7 +114,8 @@ server.on('upgrade', (request, socket, head) => {
   try { url = new URL(request.url, 'http://x'); } catch { socket.destroy(); return; }
   const address = (process.env.TRUST_PROXY === '1' && request.headers['x-forwarded-for']?.split(',').at(-1).trim())
     || request.socket.remoteAddress;
-  if (url.pathname !== '/multiplayer' || !allowed(request) || (addresses.get(address) || 0) >= MAX_PER_ADDRESS) {
+  const nearby = url.pathname === '/nearby';
+  if ((url.pathname !== '/multiplayer' && !nearby) || !allowed(request) || (addresses.get(address) || 0) >= MAX_PER_ADDRESS) {
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     return;
   }
@@ -124,7 +126,8 @@ server.on('upgrade', (request, socket, head) => {
       if (left) addresses.set(address, left); else addresses.delete(address);
     });
     ws.on('error', () => ws.terminate());
-    join(ws, cleanCode(url.searchParams.get('room')));
+    if (nearby) meet(ws, address, request);
+    else join(ws, cleanCode(url.searchParams.get('room')));
   });
 });
 
@@ -157,6 +160,30 @@ function join(ws, code) {
   });
 }
 
+// Play nearby: one lobby per network. Players with private addresses are on the server's own network.
+const lobbies = new Map();
+function meet(ws, address, request) {
+  // Behind a proxy whose addresses are not trusted everybody would look like one network.
+  const hidden = process.env.TRUST_PROXY !== '1' && request.headers['x-forwarded-for'];
+  const network = hidden ? null : isPrivateAddress(address) ? 'local' : networkOf(address);
+  if (!network) { ws.close(); return; }
+  if (!lobbies.has(network)) lobbies.set(network, new Lobby({ onEmpty: () => lobbies.delete(network) }));
+  const seat = lobbies.get(network).connect({
+    send(message) {
+      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
+    },
+    close: () => ws.close(),
+  });
+  ws.on('message', (data, binary) => {
+    if (binary || data.length > MAX_LOBBY_MESSAGE) { ws.close(); return; }
+    let message;
+    try { message = JSON.parse(data); } catch { return; }
+    seat.receive(message);
+  });
+  ws.on('close', () => seat.close());
+}
+
+setInterval(() => { for (const lobby of [...lobbies.values()]) lobby.prune(); }, 5000).unref();
 setInterval(() => { for (const room of [...rooms.values()]) room.prune(); }, 10000).unref();
 server.listen(PORT, HOST, () => console.log(`emulator and multiplayer rooms on http://${HOST}:${server.address().port}/ (site: ${SITE})`));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => process.exit(0));

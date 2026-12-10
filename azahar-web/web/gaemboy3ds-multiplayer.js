@@ -1,9 +1,9 @@
 // The Multiplayer section of the menu, and the link between a room (gaemboy3ds-net.js) and the
 // emulator: frames from the game come from the worker, frames for it go into a ring buffer in the
 // shared memory (layout: WebRing in src/network/room_member_web.cpp).
-import { Session, loadConfig } from './gaemboy3ds-net.js?v=34';
-import { lockstep } from './gaemboy3ds-lockstep.js?v=34';
-import { T, cleanCode } from './gaemboy3ds-room.js?v=34';
+import { Nearby, Session, loadConfig } from './gaemboy3ds-net.js?v=35';
+import { lockstep } from './gaemboy3ds-lockstep.js?v=35';
+import { T, cleanCode } from './gaemboy3ds-room.js?v=35';
 
 const JOINED = 10;
 const LEFT = 11;
@@ -24,6 +24,20 @@ const REASONS = {
   flood: 'Connection closed: too much data.',
   config: 'Multiplayer is not set up on this site.',
 };
+const NEARBY_REASONS = {
+  network: 'This browser does not say which network it is on. Use a room code instead.',
+  blocked: 'The other devices here cannot be reached. Use a room code instead.',
+  'not-found': 'The other devices here cannot be reached. Use a room code instead.',
+  server: 'Nearby players are not available right now. Use a room code instead.',
+};
+// Shown to nearby players who were not given a name.
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
+  const known = [[/iPhone/, 'iPhone'], [/Android/, 'Android'], [/Windows/, 'Windows PC'], [/Macintosh/, 'Mac']];
+  return known.find(([pattern]) => pattern.test(ua))?.[1] || 'Player';
+}
+const ASK_MS = 60000; // an unanswered "may I join you?" ends
 
 // hooks: onJoined(), onLeft(), notice(text, kind), log(line)
 export function createMultiplayer(root, hooks) {
@@ -42,7 +56,7 @@ export function createMultiplayer(root, hooks) {
   let stepAt = 0;
   const stats = { in: 0, out: 0, dropped: 0, holds: 0, ping: null };
 
-  const help = 'Works like local play between consoles: join the same room, then use the game\'s own local multiplayer ' +
+  const help = 'Works like local play between consoles: find each other here, then use the game\'s own local multiplayer ' +
     'mode. Everyone uses their own copy of the game.';
   el('mp-help').textContent = help;
   loadConfig().then((config) => {
@@ -115,7 +129,8 @@ export function createMultiplayer(root, hooks) {
     const busy = !!session && !inRoom;
     el('mp-out').hidden = inRoom;
     el('mp-in').hidden = !inRoom;
-    for (const id of ['mp-create', 'mp-join', 'mp-name', 'mp-code']) el(id).disabled = !ring || busy;
+    for (const id of ['mp-nearby', 'mp-create', 'mp-join', 'mp-name', 'mp-code']) el(id).disabled = !ring || busy;
+    renderNearby();
     el('mp-status').textContent = message;
     el('mp-status').className = bad ? 'bad' : '';
     if (!inRoom) return;
@@ -128,6 +143,157 @@ export function createMultiplayer(root, hooks) {
       return item;
     }));
   }
+
+  // ---- nearby players: each is asked before anyone joins; the room code goes only to who was accepted
+  const ask = el('nearby-ask');
+  const menu = root.closest('dialog');
+  let nearby = null;
+  let nearbyState = '';
+  let neighbours = [];
+  let me = null; // own id in the lobby
+  let asking = null; // { id, name, timer }: this player asked to join
+  const askers = []; // ids waiting for this player's answer
+  const neighbour = (id) => neighbours.find((player) => player.id === id);
+  const gameName = () => (game ? new TextDecoder().decode(game.subarray(9, 265)).replace(/\0+$/, '') : '');
+
+  function describeSelf() {
+    nearby?.describe({ name: el('mp-name').value.trim() || deviceName(), game: gameName(), players: welcome ? members.length : 0 });
+  }
+
+  function renderNearby() {
+    describeSelf();
+    const on = !!nearby;
+    el('mp-nearby').textContent = on ? 'Stop looking' : 'Play nearby';
+    el('mp-nearby').classList.toggle('alt', on);
+    el('mp-nearby').setAttribute('aria-pressed', on);
+    el('nearby').hidden = !on;
+    if (on) {
+      el('nearby-status').textContent = asking ? `Waiting for ${asking.name} to accept…`
+        : nearbyState === 'searching' || !nearbyState ? 'Connecting…'
+          : nearbyState !== 'on' ? NEARBY_REASONS[nearbyState] || REASONS[nearbyState] || nearbyState
+            : neighbours.length ? 'On your network:' : 'Looking for players on your Wi-Fi. They also need to tap “Play nearby”.';
+      el('nearby-list').replaceChildren(...neighbours.map((player) => {
+        const item = document.createElement('li');
+        const text = document.createElement('span');
+        const detail = document.createElement('small');
+        detail.textContent = [player.game, player.players > 1 ? `${player.players} playing` : ''].filter(Boolean).join(' · ');
+        text.append(player.name, detail);
+        const button = document.createElement('button');
+        button.type = 'button';
+        const mine = asking?.id === player.id;
+        button.textContent = mine ? 'Cancel' : 'Play';
+        button.className = mine ? 'alt' : '';
+        button.disabled = !mine && (!!asking || !!session);
+        button.onclick = () => (mine ? stopAsking(true) : askToJoin(player));
+        item.append(text, button);
+        return item;
+      }));
+    }
+    const who = neighbour(askers[0]);
+    ask.hidden = !who;
+    if (who) {
+      el2('nearby-who').textContent = `${who.name} wants to play with you`;
+      // A modal menu blocks everything outside it.
+      const home = menu?.open ? menu : document.body;
+      if (ask.parentElement !== home) home.append(ask);
+    }
+  }
+  const el2 = (id) => ask.querySelector(`#${id}`); // the prompt may be outside the menu
+
+  function askToJoin(player) {
+    if (asking || session || !nearby) return;
+    if (askers.includes(player.id)) { reply(player.id, true); return; } // both asked
+    asking = { id: player.id, name: player.name, timer: setTimeout(() => {
+      stopAsking(true);
+      render(`${player.name} did not answer.`, true);
+    }, ASK_MS) };
+    nearby.ask(player.id);
+    render();
+  }
+
+  function stopAsking(tell) {
+    if (!asking) return;
+    clearTimeout(asking.timer);
+    if (tell) nearby?.cancel(asking.id);
+    asking = null;
+    render();
+  }
+
+  async function reply(id, yes) {
+    const at = askers.indexOf(id);
+    if (at >= 0) askers.splice(at, 1);
+    renderNearby();
+    if (!yes) { nearby?.answer(id, null); return; }
+    stopAsking(true);
+    if (!welcome) await enter(null);
+    nearby?.answer(id, welcome?.code || null);
+  }
+
+  function stopNearby() {
+    stopAsking(true);
+    for (const id of askers.splice(0)) nearby?.answer(id, null);
+    nearby?.stop();
+    nearby = null;
+    neighbours = [];
+    nearbyState = '';
+    render();
+  }
+
+  function startNearby() {
+    if (nearby || !ring) return;
+    try { localStorage.setItem('gb3ds-name', el('mp-name').value.trim()); } catch { /* storage blocked */ }
+    const current = new Nearby({
+      onState: (state) => {
+        if (nearby !== current) return;
+        if (state !== nearbyState) hooks.log(`[multiplayer] nearby: ${state}`);
+        // A failed attempt keeps its explanation while the next one runs.
+        if (state !== 'searching' || !nearbyState || nearbyState === 'on') nearbyState = state;
+        renderNearby();
+      },
+      onList: (players, you) => {
+        if (nearby !== current) return;
+        neighbours = players;
+        me = you;
+        for (let i = askers.length - 1; i >= 0; i--) if (!neighbour(askers[i])) askers.splice(i, 1);
+        if (asking && !neighbour(asking.id)) {
+          const { name } = asking;
+          stopAsking(false);
+          render(`${name} is no longer there.`, true);
+        }
+        renderNearby();
+      },
+      onAsk: (id) => {
+        if (nearby !== current || askers.includes(id)) return;
+        askers.push(id);
+        if (asking?.id === id) { // both asked at the same moment: one of them creates the room
+          if (me < id) { reply(id, true); return; }
+          askers.pop();
+        }
+        renderNearby();
+      },
+      onCancel: (id) => {
+        const at = askers.indexOf(id);
+        if (at >= 0) askers.splice(at, 1);
+        renderNearby();
+      },
+      onAnswer: (id, code) => {
+        if (asking?.id !== id) return;
+        const { name } = asking;
+        stopAsking(false);
+        if (code) enter(cleanCode(code));
+        else render(`${name} cannot play right now.`, true);
+      },
+    });
+    nearby = current;
+    describeSelf();
+    current.start();
+    render();
+  }
+  el('mp-nearby').onclick = () => (nearby ? stopNearby() : startNearby());
+  el('nearby-yes').onclick = () => reply(askers[0], true);
+  el('nearby-no').onclick = () => reply(askers[0], false);
+  menu?.addEventListener('close', renderNearby);
+  el('mp-name').addEventListener('change', describeSelf);
 
   async function enter(code) {
     if (session || !ring) return;
@@ -209,7 +375,7 @@ export function createMultiplayer(root, hooks) {
       render(link);
     }
   };
-  addEventListener('pagehide', () => session?.leave());
+  addEventListener('pagehide', () => { nearby?.stop(); session?.leave(); });
 
   const invited = cleanCode(new URLSearchParams(location.search).get('room'));
   if (invited) {
@@ -225,6 +391,8 @@ export function createMultiplayer(root, hooks) {
     get members() { return members; },
     get code() { return welcome?.code; },
     get held() { return !!heldSince; },
+    get neighbours() { return neighbours; },
+    refresh: renderNearby, // the menu opened: the prompt must be inside it
     create: () => enter(null),
     join: enter,
     leave: () => session?.leave(),
@@ -237,7 +405,7 @@ export function createMultiplayer(root, hooks) {
     },
     // A frame the emulated console sent.
     fromEmulator(frame) {
-      if (frame[0] === T.GAME) game = frame;
+      if (frame[0] === T.GAME) { game = frame; describeSelf(); }
       if (!welcome) return;
       stats.out++;
       session.send(frame);

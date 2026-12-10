@@ -1,1 +1,1 @@
-return window.__gb3ds.logHistory.filter(l=>/moment the graphics|Error load/.test(l))
+const m=window.__gb3ds.multiplayer;return [m.code,m.members,m.stats]

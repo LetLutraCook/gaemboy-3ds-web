@@ -21,6 +21,25 @@ Other games that work this way need their packet layout added to that file.
 When one player's emulator gets stuck (compiling shaders, usually), the players exchanging game data
 with it pause until it recovers; otherwise the game would report a lost connection.
 
+## Play nearby
+
+Players on the same network can skip the room code: each opens *Menu → Multiplayer → Play nearby*, one taps
+**Play** next to the other's name, and the other accepts. The room code is sent only after accepting.
+
+It needs the internet to find the other player; the game data then normally stays on the local network.
+
+- Without a server, each page asks a STUN server for its network's public address and derives a broker id
+  from a hash of it. The first page to take that id runs the lobby (the list of players) and the others
+  connect to it. When it leaves, another page takes over. Only local addresses, or the network's own
+  public one, are tried for the lobby connections.
+- With a server, `/nearby` groups players by address. Behind a reverse proxy this needs `TRUST_PROXY=1`;
+  without it the server refuses, because everybody would seem to be on one network.
+
+Everyone on the network who chose *Play nearby* sees the names and games of the others, strangers on a
+shared Wi-Fi included. Whoever runs the lobby passes on the answers, so it could read a room code. Devices do
+not find each other if one is on mobile data or a VPN, if one gets only IPv6, or if the Wi-Fi separates
+its devices (guest networks).
+
 ## Choosing how players connect
 
 `multiplayer.json`, next to the page, decides. It can be changed without rebuilding.
@@ -65,7 +84,7 @@ docker run -p 8080:8080 gaemboy3ds
 | `PORT`, `HOST` | `8080`, `127.0.0.1` | `HOST=0.0.0.0` to accept connections from other machines |
 | `ORIGINS` | same host only | Other sites allowed to use the rooms, comma-separated (`https://example.com`) |
 | `MAX_ROOMS` | `500` | |
-| `TRUST_PROXY` | off | `1` behind a reverse proxy, to limit connections per `X-Forwarded-For` address |
+| `TRUST_PROXY` | off | `1` behind a reverse proxy that sets `X-Forwarded-For`: needed by *Play nearby*, and limits connections per address |
 
 Browsers only run the emulator over HTTPS (or on localhost), so put a reverse proxy with a certificate
 in front. With Caddy, which also forwards WebSockets by itself:
