@@ -1,13 +1,15 @@
 // The Multiplayer section of the menu, and the link between a room (gaemboy3ds-net.js) and the
 // emulator: frames from the game come from the worker, frames for it go into a ring buffer in the
 // shared memory (layout: WebRing in src/network/room_member_web.cpp).
-import { Session, loadConfig } from './gaemboy3ds-net.js?v=30';
-import { T, cleanCode } from './gaemboy3ds-room.js?v=30';
+import { Session, loadConfig } from './gaemboy3ds-net.js?v=31';
+import { lockstep } from './gaemboy3ds-lockstep.js?v=31';
+import { T, cleanCode } from './gaemboy3ds-room.js?v=31';
 
 const JOINED = 10;
 const LEFT = 11;
 const STALL_MS = 150; // one emulated frame taking longer than this counts as a stall
 const MAX_HOLD_MS = 30000;
+const STEP_FRESH_MS = 250; // without the other player's packets for this long, stop waiting for them
 const italian = navigator.language?.toLowerCase().startsWith('it');
 const text = (it, en) => (italian ? it : en);
 const REASONS = {
@@ -37,10 +39,12 @@ export function createMultiplayer(root, hooks) {
   let welcome = null;
   let members = [];
   let pending = null; // room to join once the game runs
-  // Shared with the worker's frame loop: [5] = 1 makes it wait, [6] is odd while a frame runs.
+  // Shared with the worker's frame loop: [5] = 1 makes it wait, [6] is odd while a frame runs,
+  // [7] = the other player's last step in a lockstep game (gaemboy3ds-lockstep.js), 0 = don't wait.
   let loop = null;
   let heldSince = 0;
   let stallTimer = 0;
+  let stepAt = 0;
   const stats = { in: 0, out: 0, dropped: 0, holds: 0, ping: null };
 
   el('mp-title').textContent = text('Multigiocatore', 'Multiplayer');
@@ -89,10 +93,16 @@ export function createMultiplayer(root, hooks) {
     stats.holds += held ? 1 : 0;
   }
 
+  function setStep(step) {
+    if (!loop || Atomics.exchange(loop, 7, step) === step) return;
+    Atomics.notify(loop, 7);
+  }
+
   // While in a room: tell the others when this emulator is stuck, so that they wait for it.
   function watchStalls(on) {
     clearInterval(stallTimer);
     hold(false);
+    setStep(0);
     if (!on || !loop) return;
     let seen = -1;
     let since = 0;
@@ -101,6 +111,7 @@ export function createMultiplayer(root, hooks) {
     const report = (value) => { stalled = value; session?.send(new Uint8Array([T.STALL, value ? 1 : 0])); };
     stallTimer = setInterval(() => {
       const now = performance.now();
+      if (now - stepAt > STEP_FRESH_MS) setStep(0);
       const step = Atomics.load(loop, 6);
       if (step !== seen) { seen = step; since = now; }
       const stuck = (step & 1) === 1 && now - since > STALL_MS;
@@ -155,7 +166,12 @@ export function createMultiplayer(root, hooks) {
         }
         render();
       },
-      onWifi: (frame) => { stats.in++; writeRing(frame); },
+      onWifi: (frame) => {
+        stats.in++;
+        writeRing(frame); // before the step: the worker runs as soon as it changes
+        const step = lockstep(frame);
+        if (step) { stepAt = performance.now(); setStep(step); }
+      },
       onHold: hold,
       onPing: (ms) => { stats.ping = stats.ping == null ? ms : stats.ping * 0.7 + ms * 0.3; render(); },
       onEnd: (reason) => {

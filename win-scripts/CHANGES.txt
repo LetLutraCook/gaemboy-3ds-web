@@ -132,3 +132,8 @@ New 3DS skin, status pill, audio on slow devices:
   web/gaemboy3ds-{room,net,multiplayer}.js, server/. Direct WebRTC on GitHub Pages, WebSocket relay with server/.
   Tested with NSMB2 co-op both ways (docs/MULTIPLAYER.md). Players wait for one whose emulator is stuck: a 6 s
   shader compile in one browser used to end the other's game with "Wireless communication has been interrupted".
+- Co-op stutter (2026-12-10, asset version 31): NSMB2 froze for ~3 frames whenever the other player's input came
+  late, while the emulator still showed 60 fps. web/gaemboy3ds-lockstep.js reads the step numbers in its packets and
+  the worker waits for the input before the next frame. Table in docs/MULTIPLAYER.md.
+- Pokemon Omega Ruby (first test, this PC, D3D11): 60 fps in the intro and Littleroot Town, ~4.7 ms per frame in
+  town; short dips while new shaders compile. Battles not reached.

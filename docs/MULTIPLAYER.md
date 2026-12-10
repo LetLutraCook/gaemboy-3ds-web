@@ -4,8 +4,19 @@ Games see ordinary 3DS **local wireless**: players join the same room from *Menu
 use the game's own local multiplayer mode. Everyone runs their own copy of the game. Tested with
 New Super Mario Bros. 2 co-op. StreetPass, Download Play and Nintendo's online services are not covered.
 
-Both sides emulate in real time, so the delay between the players matters. NSMB2 waits for the other
-player's input: it kept full speed up to 30 ms one way and slowed down to roughly 60 % at 50 ms.
+Both sides emulate in real time, so the delay between the players matters. NSMB2 needs the other
+player's input for every step and freezes for about three frames when it is late. The emulator therefore
+waits for that input itself (`web/gaemboy3ds-lockstep.js`), which costs milliseconds instead. Game steps
+per second with simulated one-way delays, before and after:
+
+| Delay | Before | After |
+|---|---|---|
+| 20 ms + up to 30 ms varying | 47 | 60 |
+| 40 ms | 59 | 60 |
+| 50 ms | 40 | 56-58 |
+| 60 ms + up to 20 ms varying | 32 | 40 |
+
+Other games that work this way need their packet layout added to that file.
 
 When one player's emulator gets stuck (compiling shaders, usually), the players exchanging game data
 with it pause until it recovers; otherwise the game would report a lost connection.

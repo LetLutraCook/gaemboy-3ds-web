@@ -1,9 +1,10 @@
 // Hosts the Emscripten module in a dedicated worker so the user's game file can be mounted with
 // WORKERFS: the core reads it lazily (FileReaderSync on slices), nothing is copied into memory or
 // uploaded anywhere. Saves live in IDBFS (IndexedDB) and are flushed periodically.
-import createGaemboy3DS from './gaemboy3ds.js?v=30';
-import { createSaveArchive } from './gaemboy3ds-archive.js?v=30';
-const ASSET_VERSION = '30';
+import createGaemboy3DS from './gaemboy3ds.js?v=31';
+import { createSaveArchive } from './gaemboy3ds-archive.js?v=31';
+import { stepNeeded } from './gaemboy3ds-lockstep.js?v=31';
+const ASSET_VERSION = '31';
 
 const SAVES = '/gaemboy/3ds/saves';
 // libctru homebrew only start NDSP if sdmc:/3ds/dspfirm.cdc exists; Azahar's HLE DSP ignores
@@ -15,7 +16,11 @@ const SLOT_COUNT = 3;
 
 const post = (type, data = {}, transfer) => self.postMessage({ type, ...data }, transfer);
 // Multiplayer frames from the emulated console (EM_JS in src/network/room_member_web.cpp).
-self.__gb3dsNetSend = (frame) => self.postMessage({ type: 'net', frame }, [frame.buffer]);
+let neededStep = 0; // of the other player, before the next frame (0: run freely)
+self.__gb3dsNetSend = (frame) => {
+  neededStep = stepNeeded(frame) || neededStep;
+  self.postMessage({ type: 'net', frame }, [frame.buffer]);
+};
 let mod = null;
 let gameKey = '';
 let storageError = null;
@@ -327,7 +332,7 @@ const loop = {
   stopped: false, // set when the WebGL context is lost: frames can no longer be drawn
   // Shared with the page: [canvas commits, mode (1 = vsync), refresh interval in µs, locked,
   // page refresh counter (written by the page), 1 while the page wants the emulation to wait for
-  // another player, odd while a frame runs]
+  // another player, odd while a frame runs, the other player's last step (0: unknown)]
   stats: new Int32Array(new SharedArrayBuffer(32)),
 };
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
@@ -352,7 +357,23 @@ function waitUntil(deadline, precise) {
 const heap32 = () => new Int32Array(loop.m.wasmMemory.buffer);
 const throttled = () => heap32()[(loop.m._gb3ds_state() + 20) >> 2] !== 0;
 
+// Lockstep games (gaemboy3ds-lockstep.js): wait for the other player's input before the next frame.
+const MAX_LOCKSTEP_WAIT_MS = 100;
+function waitForOtherPlayer() {
+  const needed = neededStep;
+  neededStep = 0;
+  if (!needed) return;
+  const give = performance.now() + MAX_LOCKSTEP_WAIT_MS;
+  for (;;) {
+    const step = Atomics.load(loop.stats, 7);
+    const left = give - performance.now();
+    if (!step || step >= needed || left <= 0) return;
+    Atomics.wait(loop.stats, 7, step, left);
+  }
+}
+
 function runOneFrame() {
+  waitForOtherPlayer();
   const t0 = performance.now();
   const gl0 = { ...perf.gl };
   const file0 = perf.file;
