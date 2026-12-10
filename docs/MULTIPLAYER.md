@@ -85,6 +85,7 @@ docker run -p 8080:8080 gaemboy3ds
 | `ORIGINS` | same host only | Other sites allowed to use the rooms, comma-separated (`https://example.com`) |
 | `MAX_ROOMS` | `500` | |
 | `TRUST_PROXY` | off | `1` behind a reverse proxy that sets `X-Forwarded-For`: needed by *Play nearby*, and limits connections per address |
+| `ADDRESS_HEADER` | off | With several proxies in a row: the header the first one puts the player's address in, e.g. `x-real-ip` |
 
 Browsers only run the emulator over HTTPS (or on localhost), so put a reverse proxy with a certificate
 in front. With Caddy, which also forwards WebSockets by itself:
@@ -108,6 +109,9 @@ location / {
     proxy_read_timeout 120s;
 }
 ```
+
+`server/deploy/` has a Docker Compose setup with [Anubis](https://anubis.techaro.lol) (a bot check) in front,
+for a server whose own reverse proxy handles HTTPS.
 
 A page hosted elsewhere, GitHub Pages included, can also use the server's rooms: set
 `{ "mode": "server", "url": "wss://play.example.com/multiplayer" }` in its `multiplayer.json` and list

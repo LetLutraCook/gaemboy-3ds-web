@@ -145,3 +145,5 @@ New 3DS skin, status pill, audio on slow devices:
   after a reload. Test scripts: fresh-edge.ps1 -Brave, play-poke.sh, poke-town.sh, kill-gpu.sh.
 - 2026-12-10 v35. Multiplayer: "Play nearby" finds players on the same network without a room code
   (Lobby in gaemboy3ds-room.js, Nearby in gaemboy3ds-net.js, /nearby in server/server.mjs).
+- 2026-12-10 Server: server/deploy/ runs the emulator behind Anubis (Docker Compose); ADDRESS_HEADER for
+  several proxies in a row. The emulator itself is unchanged (v35).

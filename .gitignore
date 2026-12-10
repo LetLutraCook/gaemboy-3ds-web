@@ -16,3 +16,4 @@ win-scripts/*.log
 *.cia
 *.cci
 
+/server/deploy/.env

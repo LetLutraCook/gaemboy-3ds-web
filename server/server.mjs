@@ -3,7 +3,8 @@
 // Environment: PORT (8080), HOST (127.0.0.1; use 0.0.0.0 in a container), ORIGINS (comma-separated
 // page origins allowed to use the rooms; default: only pages served under the same host name),
 // MAX_ROOMS (500), TRUST_PROXY=1 to take the players' addresses from X-Forwarded-For (connection limit,
-// and "Play nearby", which lists players on the same network to each other).
+// and "Play nearby", which lists players on the same network to each other), or ADDRESS_HEADER=x-real-ip to
+// take them from that header instead, when several proxies follow each other. The proxy must set it itself.
 // Browsers need HTTPS for this page: put it behind a reverse proxy that has the certificate.
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -18,6 +19,7 @@ const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '127.0.0.1';
 const ORIGINS = (process.env.ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const MAX_ROOMS = Number(process.env.MAX_ROOMS || 500);
+const ADDRESS_HEADER = (process.env.ADDRESS_HEADER || (process.env.TRUST_PROXY === '1' ? 'x-forwarded-for' : '')).toLowerCase();
 const MAX_PER_ADDRESS = 20;
 const MAX_BUFFERED = 1024 * 1024; // a member this far behind is disconnected
 const CONFIG = JSON.stringify({ mode: 'server', url: 'multiplayer' });
@@ -112,7 +114,7 @@ server.on('upgrade', (request, socket, head) => {
   socket.on('error', () => {});
   let url;
   try { url = new URL(request.url, 'http://x'); } catch { socket.destroy(); return; }
-  const address = (process.env.TRUST_PROXY === '1' && request.headers['x-forwarded-for']?.split(',').at(-1).trim())
+  const address = (ADDRESS_HEADER && request.headers[ADDRESS_HEADER]?.split(',').at(-1).trim())
     || request.socket.remoteAddress;
   const nearby = url.pathname === '/nearby';
   if ((url.pathname !== '/multiplayer' && !nearby) || !allowed(request) || (addresses.get(address) || 0) >= MAX_PER_ADDRESS) {
@@ -164,7 +166,7 @@ function join(ws, code) {
 const lobbies = new Map();
 function meet(ws, address, request) {
   // Behind a proxy whose addresses are not trusted everybody would look like one network.
-  const hidden = process.env.TRUST_PROXY !== '1' && request.headers['x-forwarded-for'];
+  const hidden = !request.headers[ADDRESS_HEADER] && request.headers['x-forwarded-for'];
   const network = hidden ? null : isPrivateAddress(address) ? 'local' : networkOf(address);
   if (!network) { ws.close(); return; }
   if (!lobbies.has(network)) lobbies.set(network, new Lobby({ onEmpty: () => lobbies.delete(network) }));

@@ -23,6 +23,8 @@ if ($Uncapped) { $args += '--disable-gpu-vsync', '--disable-frame-rate-limit' }
 if ($AsIpad) { $args += '"--user-agent=Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1"', '--touch-events=enabled' }
 if ($JsFlags) { $args += "--js-flags=$JsFlags" }
 if ($env:BROWSER_FLAGS) { $args += $env:BROWSER_FLAGS.Split(' ') }
+if ($env:BROWSER_MAP) { $args += "--ignore-certificate-errors", "`"--host-resolver-rules=MAP $env:BROWSER_MAP`"" }
+if ($env:BROWSER_UA) { $args += "`"--user-agent=$env:BROWSER_UA`"" }
 $args += $Url
 Start-Process $edge -ArgumentList $args
 for ($i = 0; $i -lt 30; $i++) {
