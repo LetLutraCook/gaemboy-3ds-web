@@ -1,10 +1,10 @@
 // Hosts the Emscripten module in a dedicated worker so the user's game file can be mounted with
 // WORKERFS: the core reads it lazily (FileReaderSync on slices), nothing is copied into memory or
 // uploaded anywhere. Saves live in IDBFS (IndexedDB) and are flushed periodically.
-import createGaemboy3DS from './gaemboy3ds.js?v=31';
-import { createSaveArchive } from './gaemboy3ds-archive.js?v=31';
-import { stepNeeded } from './gaemboy3ds-lockstep.js?v=31';
-const ASSET_VERSION = '31';
+import createGaemboy3DS from './gaemboy3ds.js?v=32';
+import { createSaveArchive } from './gaemboy3ds-archive.js?v=32';
+import { stepNeeded } from './gaemboy3ds-lockstep.js?v=32';
+const ASSET_VERSION = '32';
 
 const SAVES = '/gaemboy/3ds/saves';
 // libctru homebrew only start NDSP if sdmc:/3ds/dspfirm.cdc exists; Azahar's HLE DSP ignores
@@ -148,13 +148,13 @@ function instrumentFileReads() {
     for (let attempt = 0; ; attempt++) {
       try {
         r = fn.call(this, blob);
-        if (attempt) noteLong(`fileRead riuscita dopo ${attempt} tentativi`, performance.now() - t0);
+        if (attempt) noteLong(`fileRead succeeded after ${attempt} retries`, performance.now() - t0);
         break;
       } catch (err) {
         if (err?.name !== 'NotReadableError' || attempt >= RETRY_MS.length) {
           if (err?.name === 'NotReadableError') {
-            throw new Error('Safari non riesce più a leggere il file del gioco (NotReadableError). ' +
-              'Ricarica la pagina e riapri il gioco; se succede spesso copia la ROM in «Sul mio iPhone».');
+            throw new Error('Safari can no longer read the game file (NotReadableError). ' +
+              'Reload the page and open the game again; if it keeps happening, copy the ROM to “On My iPad/iPhone” in Files.');
           }
           throw err;
         }
@@ -200,7 +200,7 @@ async function openRomMirror(file, key) {
   const complete = ctl[1] === total;
   if (!complete && !concurrent) return null;
   if (!complete && !(await makeRoomForMirror(dir, key, file.size))) {
-    logLine('[gaemboy] spazio insufficiente per la copia locale della ROM');
+    logLine('[gaemboy] not enough space for a local copy of the ROM');
     return null;
   }
   const handle = await (await dir.getFileHandle(`${key}.bin`, { create: true }))
@@ -215,12 +215,12 @@ async function openRomMirror(file, key) {
   };
   if (complete) {
     ctl[2] = 1;
-    logLine('[gaemboy] ROM letta dalla copia locale (nessuna lettura lenta dal file)');
+    logLine('[gaemboy] ROM read from the local copy (no slow file reads)');
   } else {
-    logLine(`[gaemboy] avvio copia locale della ROM (${ctl[1]}/${total} MB già copiati)`);
+    logLine(`[gaemboy] starting the local copy of the ROM (${ctl[1]}/${total} MB already copied)`);
     const copier = new Worker(new URL(`gaemboy3ds-rommirror.js?v=${ASSET_VERSION}`, self.location));
     copier.onmessage = ({ data }) => { logLine(data.line); copier.terminate(); };
-    copier.onerror = (e) => { logLine(`[gaemboy] copia locale della ROM fallita: ${e.message}`); Atomics.store(ctl, 2, 2); };
+    copier.onerror = (e) => { logLine(`[gaemboy] local copy of the ROM failed: ${e.message}`); Atomics.store(ctl, 2, 2); };
     copier.postMessage({ file, dir: MIRROR_DIR, key, control, block: ROM_BLOCK });
   }
   return mirror;
@@ -245,7 +245,7 @@ async function makeRoomForMirror(dir, key, size) {
     const o = others.shift();
     for (const ext of ['bin', 'map']) await dir.removeEntry(`${o.key}.${ext}`).catch(() => {});
     free += o.bytes;
-    logLine(`[gaemboy] rimossa una vecchia copia locale (${(o.bytes / 1048576).toFixed(0)} MB)`);
+    logLine(`[gaemboy] removed an old local copy (${(o.bytes / 1048576).toFixed(0)} MB)`);
   }
   return free >= need;
 }
@@ -392,7 +392,7 @@ function runOneFrame() {
       .sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v.toFixed(0)}`);
     const file = perf.file - file0;
     if (file >= 2) parts.push(`file ${file.toFixed(0)}`);
-    noteLong(`frame (${parts.join(', ') || 'emulazione'})`, work);
+    noteLong(`frame (${parts.join(', ') || 'emulation'})`, work);
   }
 }
 
@@ -552,7 +552,7 @@ setInterval(() => {
 function syncSaves(reason) {
   const run = async () => {
     try {
-      if (!mod || storageError) throw new Error(storageError || 'Emulatore non disponibile.');
+      if (!mod || storageError) throw new Error(storageError || 'Emulator not available.');
       await new Promise((resolve, reject) => {
         mod.FS.syncfs(false, (err) => err ? reject(err) : resolve());
       });
@@ -571,7 +571,7 @@ function ensurePath(FS, dir) {
   for (const part of dir.split('/').filter(Boolean)) {
     cur += `/${part}`;
     if (!FS.analyzePath(cur).exists) FS.mkdir(cur);
-    if (!FS.isDir(FS.stat(cur).mode)) throw new Error(`Non è una cartella: ${cur}`);
+    if (!FS.isDir(FS.stat(cur).mode)) throw new Error(`Not a folder: ${cur}`);
   }
 }
 
@@ -598,7 +598,7 @@ function callWithStrings(strings, callback) {
     for (const text of strings) {
       const bytes = new TextEncoder().encode(text);
       const pointer = mod._malloc(bytes.length + 1);
-      if (!pointer) throw new Error('Memoria insufficiente.');
+      if (!pointer) throw new Error('Not enough memory.');
       pointers.push(pointer);
       const heap = new Uint8Array(mod.wasmMemory.buffer);
       heap.set(bytes, pointer);
@@ -613,7 +613,7 @@ function callWithStrings(strings, callback) {
 const stateDir = () => `${SAVES}/web-states/${gameKey}`;
 const cheatPath = () => `${SAVES}/web-cheats/${gameKey}.json`;
 function slotPath(slot) {
-  if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) throw new Error('Slot non valido.');
+  if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) throw new Error('Invalid slot.');
   return `${stateDir()}/slot-${slot}.gb3dsstate`;
 }
 
@@ -629,7 +629,7 @@ function listSlots() {
 
 function listCheats() {
   const count = mod._gb3ds_cheat_count();
-  if (count < 0) throw new Error('Gioco non in esecuzione.');
+  if (count < 0) throw new Error('No game is running.');
   return Array.from({ length: count }, (_, index) => ({
     name: mod.UTF8ToString(mod._gb3ds_cheat_name(index)),
     code: mod.UTF8ToString(mod._gb3ds_cheat_code(index)),
@@ -641,11 +641,11 @@ function addCheat(cheat, validateOnly = false) {
   if (!cheat || typeof cheat.name !== 'string' || typeof cheat.code !== 'string' ||
       typeof cheat.enabled !== 'boolean' || cheat.name.length > 128 ||
       cheat.code.length > 65536 || !cheat.name.trim()) {
-    throw new Error('Nome o codice cheat non valido.');
+    throw new Error('Invalid cheat name or code.');
   }
   const ok = callWithStrings([cheat.name, cheat.code], (name, code) =>
     mod._gb3ds_cheat_add(name, code, validateOnly ? -1 : Number(cheat.enabled)));
-  if (!ok) throw new Error(`Codice Gateway non valido: ${cheat.name}.`);
+  if (!ok) throw new Error(`Invalid Gateway code: ${cheat.name}.`);
 }
 
 function restoreCheats() {
@@ -653,7 +653,7 @@ function restoreCheats() {
   if (!mod.FS.analyzePath(path).exists) return;
   const data = JSON.parse(mod.FS.readFile(path, { encoding: 'utf8' }));
   if (data.version !== 1 || data.gameKey !== gameKey || !Array.isArray(data.cheats) ||
-      data.cheats.length > 256) throw new Error('Il file dei cheat non è valido.');
+      data.cheats.length > 256) throw new Error('The cheat file is not valid.');
   for (const cheat of data.cheats) addCheat(cheat, true);
   mod._gb3ds_cheat_clear();
   for (const cheat of data.cheats) addCheat(cheat);
@@ -668,7 +668,7 @@ async function persistCheats() {
     mod.FS.rename(temporary, path);
     await syncSaves('cheat');
   } catch (err) {
-    throw new Error(`Cheat applicati, ma non salvati nel browser: ${err}`);
+    throw new Error(`Cheats applied, but not saved in the browser: ${err}`);
   }
 }
 
@@ -683,7 +683,7 @@ function collectBackupEntries() {
     if (excluded.has(relative)) return;
     const absolute = relative ? `${SAVES}/${relative}` : SAVES;
     const stat = mod.FS.lstat(absolute);
-    if (mod.FS.isLink(stat.mode)) throw new Error(`Link simbolico non esportabile: ${relative}`);
+    if (mod.FS.isLink(stat.mode)) throw new Error(`Symbolic link cannot be exported: ${relative}`);
     if (mod.FS.isDir(stat.mode)) {
       for (const name of mod.FS.readdir(absolute)) {
         if (name !== '.' && name !== '..') visit(relative ? `${relative}/${name}` : name);
@@ -691,11 +691,11 @@ function collectBackupEntries() {
     } else if (mod.FS.isFile(stat.mode)) {
       if (relative.endsWith('.tmp')) return;
       bytes += stat.size;
-      if (bytes > MAX_BACKUP_BYTES) throw new Error('Backup oltre il limite di 512 MB.');
-      if (entries.length >= 65535) throw new Error('Troppi file nel backup.');
+      if (bytes > MAX_BACKUP_BYTES) throw new Error('The backup is over the 512 MB limit.');
+      if (entries.length >= 65535) throw new Error('Too many files in the backup.');
       entries.push({ name: relative, data: mod.FS.readFile(absolute), modified: stat.mtime });
     } else {
-      throw new Error(`Tipo di file non esportabile: ${relative}`);
+      throw new Error(`File type cannot be exported: ${relative}`);
     }
   }
   visit('');
@@ -703,11 +703,11 @@ function collectBackupEntries() {
 }
 
 async function command(action, data) {
-  if (!mod) throw new Error('Emulatore non ancora pronto.');
-  if (storageError) throw new Error(`Salvataggi non disponibili: ${storageError}`);
+  if (!mod) throw new Error('The emulator is not ready yet.');
+  if (storageError) throw new Error(`Saves not available: ${storageError}`);
   switch (action) {
     case 'sync-saves':
-      await syncSaves('cambio gioco');
+      await syncSaves('changing game');
       return {};
     case 'slots':
       return { slots: listSlots() };
@@ -718,49 +718,49 @@ async function command(action, data) {
       const ok = callWithStrings([temporary], (name) => mod._gb3ds_save_state_file(name));
       if (!ok) {
         if (mod.FS.analyzePath(temporary).exists) mod.FS.unlink(temporary);
-        throw new Error('Il core non è riuscito a creare lo stato. Controlla il log.');
+        throw new Error('The core could not create the save state. Check the log.');
       }
       mod.FS.rename(temporary, path);
       try {
         await syncSaves('save state');
       } catch (err) {
-        throw new Error(`Stato creato, ma non salvato nel browser: ${err}`);
+        throw new Error(`State created, but not saved in the browser: ${err}`);
       }
       return { slots: listSlots() };
     }
     case 'load-state': {
       const path = slotPath(data.slot);
-      if (!mod.FS.analyzePath(path).exists) throw new Error('Slot vuoto.');
+      if (!mod.FS.analyzePath(path).exists) throw new Error('Empty slot.');
       const ok = callWithStrings([path], (name) => mod._gb3ds_load_state_file(name));
-      if (!ok) throw new Error('Stato incompatibile o danneggiato. Controlla il log.');
+      if (!ok) throw new Error('Incompatible or damaged save state. Check the log.');
       return { slots: listSlots() };
     }
     case 'delete-state': {
       const path = slotPath(data.slot);
-      if (!mod.FS.analyzePath(path).exists) throw new Error('Slot vuoto.');
+      if (!mod.FS.analyzePath(path).exists) throw new Error('Empty slot.');
       mod.FS.unlink(path);
       try {
-        await syncSaves('eliminazione stato');
+        await syncSaves('deleting a state');
       } catch (err) {
-        throw new Error(`Stato eliminato nella sessione, ma non nel browser: ${err}`);
+        throw new Error(`State deleted in this session, but not in the browser: ${err}`);
       }
       return { slots: listSlots() };
     }
     case 'cheats':
       return { cheats: listCheats() };
     case 'add-cheat':
-      if (mod._gb3ds_cheat_count() >= 256) throw new Error('Limite di 256 cheat raggiunto.');
+      if (mod._gb3ds_cheat_count() >= 256) throw new Error('Limit of 256 cheats reached.');
       addCheat({ name: data.name.trim(), code: data.code, enabled: !!data.enabled });
       await persistCheats();
       return { cheats: listCheats() };
     case 'toggle-cheat':
       if (!mod._gb3ds_cheat_set_enabled(data.index, Number(!!data.enabled))) {
-        throw new Error('Cheat non trovato.');
+        throw new Error('Cheat not found.');
       }
       await persistCheats();
       return { cheats: listCheats() };
     case 'delete-cheat':
-      if (!mod._gb3ds_cheat_remove(data.index)) throw new Error('Cheat non trovato.');
+      if (!mod._gb3ds_cheat_remove(data.index)) throw new Error('Cheat not found.');
       await persistCheats();
       return { cheats: listCheats() };
     case 'export-saves': {
@@ -769,7 +769,7 @@ async function command(action, data) {
       return { archive: createSaveArchive(entries), files: entries.length };
     }
     default:
-      throw new Error(`Operazione sconosciuta: ${action}`);
+      throw new Error(`Unknown operation: ${action}`);
   }
 }
 
@@ -782,16 +782,16 @@ async function createWithMemoryRetry(options) {
   for (let attempt = 0; ; attempt++) {
     try {
       const m = await createGaemboy3DS(options);
-      if (attempt) logLine(`[gaemboy] memoria allocata al tentativo ${attempt + 1}`);
+      if (attempt) logLine(`[gaemboy] memory allocated on attempt ${attempt + 1}`);
       return m;
     } catch (err) {
       const isMemory = err instanceof RangeError || /\bMemory\b|out of memory/i.test(String(err?.stack || err));
       if (!isMemory) throw err;
       if (attempt >= MEMORY_RETRY_MS.length) {
-        throw new Error('Safari non ha concesso la memoria necessaria (1 GB). Chiudi le altre schede, ' +
-          'chiudi e riapri Safari, poi riprova.');
+        throw new Error('Safari did not grant the memory needed (1 GB). Close the other tabs, ' +
+          'close and reopen Safari, then try again.');
       }
-      logLine(`[gaemboy] allocazione memoria fallita, nuovo tentativo tra ${MEMORY_RETRY_MS[attempt]} ms`);
+      logLine(`[gaemboy] memory allocation failed, trying again in ${MEMORY_RETRY_MS[attempt]} ms`);
       await new Promise((r) => setTimeout(r, MEMORY_RETRY_MS[attempt]));
     }
   }
@@ -799,7 +799,7 @@ async function createWithMemoryRetry(options) {
 
 self.onmessage = async ({ data }) => {
   if (data.type === 'sync') {
-    syncSaves('richiesta').catch((err) => logLine(`[gaemboy] sincronizzazione fallita: ${err}`));
+    syncSaves('request').catch((err) => logLine(`[gaemboy] sync failed: ${err}`));
     return;
   }
   if (data.type === 'debug-lose-context') {
@@ -848,11 +848,11 @@ self.onmessage = async ({ data }) => {
   // while every GL call silently does nothing: tell the page so it can say so.
   gameCanvas = data.canvas || null;
   data.canvas?.addEventListener?.('webglcontextlost', (e) => {
-    logLine('[video] contesto WebGL perso (driver della GPU o processo GPU del browser riavviato)');
+    logLine('[video] WebGL context lost (GPU driver or browser GPU process restarted)');
     // Without a context the core cannot run (it stops and reports an error every frame): stop the
     // frame loop and store the game's own saves now, so a reload continues from them.
     loop.stopped = true;
-    syncSaves('contesto WebGL perso').catch((err) => logLine(`[gaemboy] sincronizzazione fallita: ${err}`));
+    syncSaves('WebGL context lost').catch((err) => logLine(`[gaemboy] sync failed: ${err}`));
     post('context-lost');
   });
   try {
@@ -860,7 +860,7 @@ self.onmessage = async ({ data }) => {
     try {
       romMirror = await openRomMirror(file, gameKey);
     } catch (err) {
-      logLine(`[gaemboy] copia locale della ROM non disponibile: ${err?.name || ''} ${err?.message || err}`);
+      logLine(`[gaemboy] local copy of the ROM not available: ${err?.name || ''} ${err?.message || err}`);
     }
     mod = await createWithMemoryRetry({
       canvas: data.canvas || undefined,
@@ -884,7 +884,7 @@ self.onmessage = async ({ data }) => {
         FS.syncfs(true, (err) => {
           if (err) {
             storageError = String(err);
-            logLine(`[gaemboy] IDBFS non disponibile: ${err}`);
+            logLine(`[gaemboy] IDBFS not available: ${err}`);
           }
           if (data.dspPlaceholder !== false) {
             try {
@@ -913,11 +913,11 @@ self.onmessage = async ({ data }) => {
       try {
         restoreCheats();
       } catch (err) {
-        post('warning', { message: `Impossibile ripristinare i cheat: ${err.message || err}` });
+        post('warning', { message: `The cheats could not be restored: ${err.message || err}` });
       }
     }
     setInterval(() => {
-      syncSaves('periodico').catch((err) => logLine(`[gaemboy] sincronizzazione fallita: ${err}`));
+      syncSaves('periodic').catch((err) => logLine(`[gaemboy] sync failed: ${err}`));
     }, SYNC_MS);
   } catch (err) {
     post('error', { message: err?.message ? `${err.name}: ${err.message}\n${err.stack || ''}`.trim() : String(err) });

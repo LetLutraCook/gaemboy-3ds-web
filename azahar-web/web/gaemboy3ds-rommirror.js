@@ -58,11 +58,11 @@ self.onmessage = async ({ data }) => {
     saveMap();
     Atomics.store(ctl, 2, 1);
     const s = (performance.now() - t0) / 1000;
-    self.postMessage({ type: 'done', line: `[gaemboy] copia locale della ROM completata: ` +
+    self.postMessage({ type: 'done', line: `[gaemboy] local copy of the ROM finished: ` +
       `${(copiedBytes / 1048576).toFixed(0)} MB in ${s.toFixed(1)} s (${(copiedBytes / 1048576 / s).toFixed(1)} MB/s)` });
   } catch (err) {
     Atomics.store(ctl, 2, 2);
-    self.postMessage({ type: 'done', line: `[gaemboy] copia locale della ROM interrotta: ${err?.name || ''} ${err?.message || err}` });
+    self.postMessage({ type: 'done', line: `[gaemboy] local copy of the ROM stopped: ${err?.name || ''} ${err?.message || err}` });
   } finally {
     try { bin?.close(); } catch {}
     try { map?.close(); } catch {}

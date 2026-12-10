@@ -2,7 +2,7 @@
 const b = window.__gb3ds;
 const h = b.hitch;
 const lines = (document.getElementById('log')?.textContent || '').split(String.fromCharCode(10));
-const frames = lines.filter((l) => l.includes('chiamata lenta: frame')).map((l) => l.replace(/^.*chiamata lenta: /, ''));
+const frames = lines.filter((l) => l.includes('slow call: frame')).map((l) => l.replace(/^.*slow call: /, ''));
 return {
   s: h.seconds, ticks: h.ticks, avgTick: +(h.tickMs / Math.max(1, h.ticks)).toFixed(2),
   gaps25_50_100_250_1000: h.gaps, lostMs: h.lostMs, glCallsPerTick: Math.round(h.glCalls / Math.max(1, h.ticks)),

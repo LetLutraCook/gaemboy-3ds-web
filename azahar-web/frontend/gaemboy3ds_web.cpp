@@ -60,6 +60,7 @@ extern int g_web_int_attribs; // gl_shader_util.cpp
 extern int g_web_prime;       // gl_shader_util.cpp
 extern int g_web_index16;     // gl_rasterizer.cpp
 extern int g_web_lut_mode;    // gl_rasterizer.cpp
+extern bool g_web_hold;       // gl_rasterizer.cpp
 extern std::string g_web_shader_cache_id; // gl_shader_util.cpp
 struct WebShaderStats {
     int warmup_total;
@@ -196,7 +197,7 @@ public:
     }
     void SetEffect(Service::CAM::Effect effect) override {
         if (effect != Service::CAM::Effect::NoEffect) {
-            std::printf("[gaemboy] effetto fotocamera %d non supportato\n",
+            std::printf("[gaemboy] camera effect %d not supported\n",
                         static_cast<int>(effect));
         }
     }
@@ -588,7 +589,7 @@ void StepFrame(void*) {
 int RunIoSelfTest(const char* path) {
     FileUtil::IOFile file(path, "rb");
     if (!file.IsOpen()) {
-        SetMessage("io-selftest: impossibile aprire il file");
+        SetMessage("io-selftest: cannot open the file");
         return 1;
     }
     const uint64_t size = file.GetSize();
@@ -616,7 +617,7 @@ int RunIoSelfTest(const char* path) {
                       pread_ok ? "OK" : "FAIL");
         std::printf("%s\n", line);
     }
-    std::snprintf(line, sizeof(line), "io-selftest: size=%llu, letture corrette %d/%d",
+    std::snprintf(line, sizeof(line), "io-selftest: size=%llu, correct reads %d/%d",
                   static_cast<unsigned long long>(size), ok, checked);
     SetMessage(line);
     g_state.status = ok == checked ? 2 : 3;
@@ -665,7 +666,7 @@ EMSCRIPTEN_KEEPALIVE int gb3ds_save_state_file(const char* path) {
     try {
         const size_t size = retro_serialize_size();
         if (size == 0 || size > max_size) {
-            std::fprintf(stderr, "[gaemboy] save state non disponibile o troppo grande\n");
+            std::fprintf(stderr, "[gaemboy] save state not available or too large\n");
             return 0;
         }
         std::vector<uint8_t> data(size);
@@ -676,7 +677,7 @@ EMSCRIPTEN_KEEPALIVE int gb3ds_save_state_file(const char* path) {
         file.close();
         return file ? 1 : 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[gaemboy] errore save state: %s\n", e.what());
+        std::fprintf(stderr, "[gaemboy] save state error: %s\n", e.what());
         return 0;
     }
 }
@@ -694,7 +695,7 @@ EMSCRIPTEN_KEEPALIVE int gb3ds_load_state_file(const char* path) {
         if (!file.read(reinterpret_cast<char*>(data.data()), size)) return 0;
         return retro_unserialize(data.data(), data.size()) ? 1 : 0;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[gaemboy] errore caricamento save state: %s\n", e.what());
+        std::fprintf(stderr, "[gaemboy] error loading the save state: %s\n", e.what());
         return 0;
     }
 }
@@ -819,6 +820,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--prime=0") == 0) OpenGL::g_web_prime = 0;
         if (std::strncmp(argv[i], "--idx16=", 8) == 0) OpenGL::g_web_index16 = std::atoi(argv[i] + 8);
         if (std::strcmp(argv[i], "--timing=2") == 0) VideoCore::WebTiming::per_draw = true;
+        if (std::strcmp(argv[i], "--hold=0") == 0) OpenGL::g_web_hold = false;
         if (std::strncmp(argv[i], "--lut=", 6) == 0) OpenGL::g_web_lut_mode = std::atoi(argv[i] + 6);
         if (std::strncmp(argv[i], "--jitoff=", 9) == 0) Core::FastInterp::WasmJit::g_off_mask = std::atoi(argv[i] + 9);
         if (std::strncmp(argv[i], "--jit=", 6) == 0) {
@@ -874,8 +876,8 @@ int main(int argc, char** argv) {
     const auto load_start = std::chrono::steady_clock::now();
     if (!retro_load_game(&info)) {
         char reason[sizeof(g_state.message)];
-        std::snprintf(reason, sizeof(reason), "Caricamento fallito: %s",
-                      g_state.message_seq > 0 ? g_state.message : "formato non riconosciuto");
+        std::snprintf(reason, sizeof(reason), "Loading failed: %s",
+                      g_state.message_seq > 0 ? g_state.message : "format not recognised");
         g_state.status = 3;
         SetMessage(reason);
         return 1;
@@ -898,7 +900,7 @@ int main(int argc, char** argv) {
         EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = emscripten_webgl_create_context("#canvas", &attrs);
         if (ctx <= 0) {
             g_state.status = 3;
-            SetMessage("Impossibile creare il contesto WebGL2 sull'OffscreenCanvas");
+            SetMessage("Could not create the WebGL2 context on the OffscreenCanvas");
             return 1;
         }
         emscripten_webgl_make_context_current(ctx);

@@ -30,23 +30,23 @@ The full development log, with benchmarks, problems found and fixes, is in Itali
 
 - **Two views:** select a local ROM/folder, then play with both 3DS screens stacked above the
   controls. The views share one document so local file access is not lost during launch.
-  On iPhone, use *Apri ROM* to select a game from Files.
+  On iPhone, use *Open ROM* to select a game from Files.
 - **Touch controls:** multitouch A/B/X/Y, D-pad, L/R/ZL/ZR, Start/Select, draggable Circle Pad and
   C-Stick. The lower screen remains touch-sensitive. Keyboard and gamepad controls still work.
   Opening the menu, switching apps or losing focus releases held inputs.
 - **Game menu:** audio, speed, save sync, save states/backup, cheats, microphone/camera and
   diagnostic logs. Diagnostics are hidden by default; only FPS/speed remain on the game view.
-  The menu does not pause emulation, but blocks gameplay input while open. *Cambia gioco*
+  The menu does not pause emulation, but blocks gameplay input while open. *Change game*
   confirms leaving, synchronizes existing saves and reloads the selection view; save your
   progress in-game or in a state first. If synchronization fails, the current game stays open.
 - **Game library from a local folder:** choose a folder containing games (subfolders included).
   The games are never copied into the browser or uploaded: only the list is stored, and a game is
   read lazily from the folder when it is launched. Saves, states and cheats stay in the browser.
-  Press *Aggiorna* after adding games. Chromium browsers remember the folder (they may ask for
+  Press *Refresh* after adding games. Chromium browsers remember the folder (they may ask for
   permission again after a reload); Safari and Firefox use a folder selector whose access lasts
-  only for the page session: after a reload, *Gioca* opens the folder selector and launches the
+  only for the page session: after a reload, *Play* opens the folder selector and launches the
   game once the same folder is confirmed (browsers cannot preselect the folder path). To launch
-  another game, use *Menu → Cambia gioco* (reloads the page).
+  another game, use *Menu → Change game* (reloads the page).
 - **Save states:** three slots per game file. Load, overwrite or delete them in the page.
   States may be incompatible with another game or core version; keep normal in-game saves too.
   Slots use a fingerprint of the file size and sampled contents, not a full-file hash.

@@ -1,0 +1,1 @@
+const g=window.__gb3ds; return {ua:navigator.userAgent.slice(13,20),v:[...document.scripts].map(s=>s.src).join(),lost:g.contextLost,log:g.logHistory.filter(l=>/arg|error|errore|warn|shader|lut|stream|memor|GL|abort|exception/i.test(l)&&!/frame-split|unimplemented|draw-mix|queue/.test(l)).slice(0,40).map(l=>l.slice(0,200))}

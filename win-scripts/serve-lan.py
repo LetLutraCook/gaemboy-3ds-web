@@ -100,8 +100,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 page = f'''<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Giochi</title><style>body{{font:16px system-ui;background:#111418;color:#e8eaed;padding:16px;max-width:600px;margin:auto}}
 a{{color:#8ab4f8;font-size:1.1rem}}li{{margin:14px 0}}span{{color:#9aa0a6}}</style>
-<h1>I tuoi giochi</h1><p>Tocca per scaricare nell'app File, poi aprilo dall'emulatore con «Apri ROM…».</p>
-<ul>{rows}</ul><p><a href="/">→ Apri l'emulatore</a></p>'''
+<h1>Your games</h1><p>Tap to download to the Files app, then open it from the emulator with “Open ROM…”.</p>
+<ul>{rows}</ul><p><a href="/">→ Open the emulator</a></p>'''
                 return self.send_bytes(page.encode(), 'text/html; charset=utf-8')
             if name not in self.games():
                 return self.send_error(404)

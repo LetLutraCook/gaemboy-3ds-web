@@ -1,33 +1,28 @@
 // The Multiplayer section of the menu, and the link between a room (gaemboy3ds-net.js) and the
 // emulator: frames from the game come from the worker, frames for it go into a ring buffer in the
 // shared memory (layout: WebRing in src/network/room_member_web.cpp).
-import { Session, loadConfig } from './gaemboy3ds-net.js?v=31';
-import { lockstep } from './gaemboy3ds-lockstep.js?v=31';
-import { T, cleanCode } from './gaemboy3ds-room.js?v=31';
+import { Session, loadConfig } from './gaemboy3ds-net.js?v=32';
+import { lockstep } from './gaemboy3ds-lockstep.js?v=32';
+import { T, cleanCode } from './gaemboy3ds-room.js?v=32';
 
 const JOINED = 10;
 const LEFT = 11;
 const STALL_MS = 150; // one emulated frame taking longer than this counts as a stall
 const MAX_HOLD_MS = 30000;
 const STEP_FRESH_MS = 250; // without the other player's packets for this long, stop waiting for them
-const italian = navigator.language?.toLowerCase().startsWith('it');
-const text = (it, en) => (italian ? it : en);
 const REASONS = {
-  'not-found': text('Stanza non trovata: controlla il codice e che chi l\'ha creata sia ancora collegato.',
-    'Room not found: check the code, and that the player who created it is still connected.'),
-  blocked: text('Le due reti non permettono un collegamento diretto. Prova un\'altra rete Wi-Fi (non dati mobili o VPN).',
-    'These two networks do not allow a direct connection. Try another Wi-Fi network (not mobile data or a VPN).'),
-  broker: text('Il servizio che mette in contatto i giocatori non risponde. Riprova tra poco.',
-    'The service that introduces players is not responding. Try again shortly.'),
-  server: text('Il server multigiocatore non risponde.', 'The multiplayer server is not responding.'),
-  webrtc: text('Questo browser non supporta i collegamenti diretti (WebRTC).', 'This browser does not support direct connections (WebRTC).'),
-  full: text('La stanza è piena.', 'The room is full.'),
-  version: text('I giocatori usano versioni diverse: ricaricate entrambi la pagina.', 'The players have different versions: both reload the page.'),
-  lost: text('Collegamento alla stanza perso.', 'Connection to the room lost.'),
-  busy: text('Il server ha troppe stanze aperte. Riprova più tardi.', 'The server has too many open rooms. Try again later.'),
-  timeout: text('La stanza non risponde.', 'The room is not responding.'),
-  flood: text('Collegamento chiuso: troppi dati.', 'Connection closed: too much data.'),
-  config: text('Multigiocatore non configurato su questo sito.', 'Multiplayer is not set up on this site.'),
+  'not-found': 'Room not found: check the code, and that the player who created it is still connected.',
+  blocked: 'These two networks do not allow a direct connection. Try another Wi-Fi network (not mobile data or a VPN).',
+  broker: 'The service that introduces players is not responding. Try again shortly.',
+  server: 'The multiplayer server is not responding.',
+  webrtc: 'This browser does not support direct connections (WebRTC).',
+  full: 'The room is full.',
+  version: 'The players have different versions: both reload the page.',
+  lost: 'Connection to the room lost.',
+  busy: 'The server has too many open rooms. Try again later.',
+  timeout: 'The room is not responding.',
+  flood: 'Connection closed: too much data.',
+  config: 'Multiplayer is not set up on this site.',
 };
 
 // hooks: onJoined(), onLeft(), notice(text, kind), log(line)
@@ -47,22 +42,12 @@ export function createMultiplayer(root, hooks) {
   let stepAt = 0;
   const stats = { in: 0, out: 0, dropped: 0, holds: 0, ping: null };
 
-  el('mp-title').textContent = text('Multigiocatore', 'Multiplayer');
-  el('mp-name-label').textContent = text('Il tuo nome', 'Your name');
-  el('mp-create').textContent = text('Crea stanza', 'Create room');
-  el('mp-code-label').textContent = text('Codice stanza', 'Room code');
-  el('mp-join').textContent = text('Entra', 'Join');
-  el('mp-copy').textContent = text('Copia link d\'invito', 'Copy invite link');
-  el('mp-leave').textContent = text('Esci dalla stanza', 'Leave room');
-  const help = text('Come il gioco locale tra due console: entrate nella stessa stanza, poi usate la modalità ' +
-    'multigiocatore locale del gioco. Ognuno usa la propria copia del gioco.',
-  'Works like local play between consoles: join the same room, then use the game\'s own local multiplayer ' +
-    'mode. Everyone uses their own copy of the game.');
+  const help = 'Works like local play between consoles: join the same room, then use the game\'s own local multiplayer ' +
+    'mode. Everyone uses their own copy of the game.';
   el('mp-help').textContent = help;
   loadConfig().then((config) => {
     if (config.mode !== 'p2p') return;
-    el('mp-help').textContent = `${help} ${text('I giocatori si collegano direttamente: i loro indirizzi IP sono visibili tra loro.',
-      'Players connect directly to each other, so they can see each other\'s IP address.')}`;
+    el('mp-help').textContent = `${help} Players connect directly to each other, so they can see each other's IP address.`;
   }).catch(() => {});
   try { el('mp-name').value = localStorage.getItem('gb3ds-name') || ''; } catch { /* storage blocked */ }
 
@@ -119,7 +104,7 @@ export function createMultiplayer(root, hooks) {
       if (!heldSince) { told = false; return; }
       if (!told && now - heldSince > 1000) {
         told = true;
-        hooks.notice(text('In attesa dell\'altro giocatore…', 'Waiting for the other player…'));
+        hooks.notice('Waiting for the other player…');
       }
       if (now - heldSince > MAX_HOLD_MS) hold(false);
     }, 30);
@@ -138,7 +123,7 @@ export function createMultiplayer(root, hooks) {
     el('mp-ping').textContent = stats.ping == null ? '' : `${Math.round(stats.ping)} ms`;
     el('mp-members').replaceChildren(...members.map((member) => {
       const item = document.createElement('li');
-      const you = member.key === welcome.key ? ` (${text('tu', 'you')})` : '';
+      const you = member.key === welcome.key ? ' (you)' : '';
       item.textContent = `${member.name}${you}${member.game?.name ? ` · ${member.game.name}` : ''}`;
       return item;
     }));
@@ -161,8 +146,8 @@ export function createMultiplayer(root, hooks) {
         const before = members.length;
         members = list;
         if (before && list.length !== before) {
-          hooks.notice(list.length > before ? text('Un giocatore è entrato nella stanza.', 'A player joined the room.')
-            : text('Un giocatore ha lasciato la stanza.', 'A player left the room.'));
+          hooks.notice(list.length > before ? 'A player joined the room.'
+            : 'A player left the room.');
         }
         render();
       },
@@ -192,7 +177,7 @@ export function createMultiplayer(root, hooks) {
       },
     });
     session = current;
-    render(code ? text('Collegamento alla stanza…', 'Connecting to the room…') : text('Creazione della stanza…', 'Creating the room…'));
+    render(code ? 'Connecting to the room…' : 'Creating the room…');
     try {
       await current.start({ code, name, game });
     } catch (err) {
@@ -209,7 +194,7 @@ export function createMultiplayer(root, hooks) {
   el('mp-create').onclick = () => enter(null);
   const join = () => {
     const code = cleanCode(el('mp-code').value);
-    if (code.length < 4) { render(text('Scrivi il codice della stanza.', 'Type the room code.'), true); return; }
+    if (code.length < 4) { render('Type the room code.', true); return; }
     enter(code);
   };
   el('mp-join').onclick = join;
@@ -219,7 +204,7 @@ export function createMultiplayer(root, hooks) {
     const link = `${location.origin}${location.pathname}?room=${welcome.code}`;
     try {
       await navigator.clipboard.writeText(link);
-      render(text('Link copiato.', 'Link copied.'));
+      render('Link copied.');
     } catch {
       render(link);
     }
@@ -230,7 +215,7 @@ export function createMultiplayer(root, hooks) {
   if (invited) {
     pending = invited;
     el('mp-code').value = invited;
-    hooks.notice(text(`Invito alla stanza ${invited}: scegli il gioco per entrare.`, `Invited to room ${invited}: choose the game to join.`));
+    hooks.notice(`Invited to room ${invited}: choose the game to join.`);
   }
   render();
 
