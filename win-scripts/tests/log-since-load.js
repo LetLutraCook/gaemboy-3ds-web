@@ -1,0 +1,1 @@
+const H = window.__gb3ds.logHistory; let i = H.findLastIndex((l) => /ReportDriverInfo:133/.test(l)); return [...H.slice(Math.max(0, i - 25), i).map((l) => 'PRE ' + l.slice(0, 230)), ...H.slice(i).map((l) => l.slice(0, 260))].slice(0, 120).join('\n');

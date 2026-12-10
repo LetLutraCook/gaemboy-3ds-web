@@ -4,8 +4,8 @@
 set -e
 R=/c/Users/lutra/git/baselines/gaemboy-3ds-web
 cd $R/third_party/azahar-full
-git ls-files --others --exclude-standard src | xargs -r git add -N
-git diff --ignore-submodules=all > ../../azahar-web/patches/azahar.patch
+git ls-files --others --exclude-standard src | xargs -r git add -N 2>/dev/null
+git diff --ignore-submodules=all > ../../azahar-web/patches/azahar.patch 2>/dev/null
 cd $R
 MSYS_NO_PATHCONV=1 robocopy 'C:\Users\lutra\git\baselines\win-scripts' 'C:\Users\lutra\git\baselines\gaemboy-3ds-web\win-scripts' /MIR /XD lan-cert reports node_modules /XF '*.log' '*.output' .mark > /dev/null || [ $? -lt 8 ]
 git add -A azahar-web win-scripts
