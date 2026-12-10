@@ -119,3 +119,7 @@ New 3DS skin, status pill, audio on slow devices:
   instead of 4 texParameteri per texture: creating it mid-game froze the iPad for ~1.4 s.
   Remaining iPad stutters: single trivial WebGL calls blocking ~250 ms now and then (likely WebKit's
   GPU-process command stream filling up during bursts).
+- WebGL queue (2026-12-10, ?stream=batch, default except on Apple devices): draws are recorded and
+  their vertices/uniforms uploaded once per frame instead of twice per draw. Browser GPU process CPU
+  per 30 s: SM3DL 5.9 -> 3.3 s, NSMB2 8.9 -> 4.9 s. Not tested on the iPad yet.
+- Save states: the black/blue screen after loading one is fixed (deleted shader programs were reused).
