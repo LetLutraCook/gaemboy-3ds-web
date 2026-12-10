@@ -3313,6 +3313,393 @@ index 000000000..904de7ada
 +/// Takes the stashed function for pc if the block still has the same extent and code
 +
 +} // namespace Core::FastInterp::WasmJit
+diff --git a/src/core/core.cpp b/src/core/core.cpp
+index f55b92a34..e5b5d0c67 100644
+--- a/src/core/core.cpp
++++ b/src/core/core.cpp
+@@ -131,6 +131,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
+ #endif
+ 
+     ProcessPendingWork();
++#ifdef __EMSCRIPTEN__
++    Network::WebPoll();
++#endif
+ 
+     Signal signal{Signal::None};
+     u32 param{};
+diff --git a/src/core/hle/service/nwm/nwm_uds.cpp b/src/core/hle/service/nwm/nwm_uds.cpp
+index 8285ef4c0..b004ea7c5 100644
+--- a/src/core/hle/service/nwm/nwm_uds.cpp
++++ b/src/core/hle/service/nwm/nwm_uds.cpp
+@@ -1736,14 +1736,24 @@ NWM_UDS::NWM_UDS(Core::System& system) : ServiceFramework("nwm::UDS"), system(sy
+     if (auto room_member = Network::GetRoomMember().lock()) {
+         wifi_packet_received = room_member->BindOnWifiPacketReceived(
+             [this](const Network::WifiPacket& packet) { OnWifiPacketReceived(packet); });
++#ifdef __EMSCRIPTEN__
++        // The page can join a room while the game is running, which assigns a new MAC address.
++        room_state_changed = room_member->BindOnStateChanged([this](const auto&) {
++            this->system.Kernel().GetSharedPageHandler().SetMacAddress(GetMacAddress());
++        });
++#endif
+     } else {
+         LOG_ERROR(Service_NWM, "Network isn't initalized");
+     }
+ }
+ 
+ NWM_UDS::~NWM_UDS() {
+-    if (auto room_member = Network::GetRoomMember().lock())
++    if (auto room_member = Network::GetRoomMember().lock()) {
+         room_member->Unbind(wifi_packet_received);
++#ifdef __EMSCRIPTEN__
++        room_member->Unbind(room_state_changed);
++#endif
++    }
+ 
+     system.CoreTiming().UnscheduleEvent(beacon_broadcast_event, 0);
+ }
+diff --git a/src/core/hle/service/nwm/nwm_uds.h b/src/core/hle/service/nwm/nwm_uds.h
+index b06b0017f..d47845c7e 100644
+--- a/src/core/hle/service/nwm/nwm_uds.h
++++ b/src/core/hle/service/nwm/nwm_uds.h
+@@ -639,6 +639,9 @@ private:
+ 
+     // Callback identifier for the OnWifiPacketReceived event.
+     Network::RoomMember::CallbackHandle<Network::WifiPacket> wifi_packet_received;
++#ifdef __EMSCRIPTEN__
++    Network::RoomMember::CallbackHandle<Network::RoomMember::State> room_state_changed;
++#endif
+ 
+     // Mutex to synchronize access to the connection status between the emulation thread and the
+     // network thread.
+diff --git a/src/network/CMakeLists.txt b/src/network/CMakeLists.txt
+index 5c5789b87..3038e502f 100644
+--- a/src/network/CMakeLists.txt
++++ b/src/network/CMakeLists.txt
+@@ -19,6 +19,14 @@ add_library(network STATIC EXCLUDE_FROM_ALL
+     verify_user.h
+ )
+ 
++# Browsers have no UDP sockets: the page owns the room connection there.
++if (EMSCRIPTEN)
++    get_target_property(NETWORK_SOURCES network SOURCES)
++    list(REMOVE_ITEM NETWORK_SOURCES room_member.cpp)
++    set_target_properties(network PROPERTIES SOURCES "${NETWORK_SOURCES}")
++    target_sources(network PRIVATE room_member_web.cpp)
++endif()
++
+ create_target_directory_groups(network)
+ 
+ if (ENABLE_WEB_SERVICE)
+diff --git a/src/network/network.cpp b/src/network/network.cpp
+index d35b3d94d..c1f3ec955 100644
+--- a/src/network/network.cpp
++++ b/src/network/network.cpp
+@@ -14,6 +14,10 @@ static std::shared_ptr<Room> g_room;              ///< Room (Server) for network
+ // TODO(B3N30): Put these globals into a networking class
+ 
+ bool Init() {
++#ifdef __EMSCRIPTEN__
++    g_room_member = std::make_shared<RoomMember>(); // no ENet, see room_member_web.cpp
++    return true;
++#else
+     if (enet_initialize() != 0) {
+         LOG_ERROR(Network, "Error initalizing ENet");
+         return false;
+@@ -22,6 +26,7 @@ bool Init() {
+     g_room_member = std::make_shared<RoomMember>();
+     LOG_DEBUG(Network, "initialized OK");
+     return true;
++#endif
+ }
+ 
+ std::weak_ptr<Room> GetRoom() {
+diff --git a/src/network/network.h b/src/network/network.h
+index fea1f5a20..178af9118 100644
+--- a/src/network/network.h
++++ b/src/network/network.h
+@@ -22,4 +22,13 @@ std::weak_ptr<RoomMember> GetRoomMember();
+ /// Unregisters the network device, the room, and the room member and shut them down.
+ void Shutdown();
+ 
++#ifdef __EMSCRIPTEN__
++/// Handles the frames the page has received from the room since the last call. Cheap when there are
++/// none. Call on the emulation thread, outside of service calls.
++void WebPoll();
++
++/// The shared ring buffer those frames arrive in (room_member_web.cpp).
++void* WebRingPointer();
++#endif
++
+ } // namespace Network
+diff --git a/src/network/room_member.h b/src/network/room_member.h
+index 4e9108757..81b158bb7 100644
+--- a/src/network/room_member.h
++++ b/src/network/room_member.h
+@@ -270,6 +270,11 @@ public:
+      */
+     void Leave();
+ 
++#ifdef __EMSCRIPTEN__
++    /// Handles one frame from the page (room_member_web.cpp).
++    void WebReceive(const u8* data, std::size_t size);
++#endif
++
+ private:
+     class RoomMemberImpl;
+     std::unique_ptr<RoomMemberImpl> room_member_impl;
+diff --git a/src/network/room_member_web.cpp b/src/network/room_member_web.cpp
+new file mode 100644
+index 000000000..b148b9195
+--- /dev/null
++++ b/src/network/room_member_web.cpp
+@@ -0,0 +1,247 @@
++// Copyright Citra Emulator Project / Azahar Emulator Project
++// Licensed under GPLv2 or any later version
++// Refer to the license.txt file included.
++
++// Browser version of RoomMember. Browsers have no UDP sockets for ENet, so the page owns the
++// connection to the room (WebRTC between browsers, or a WebSocket to a server) and this class only
++// exchanges frames with it:
++//   to the page:   self.__gb3dsNetSend(Uint8Array), called on the emulation thread
++//   from the page: a ring buffer in the shared memory, read by WebPoll() on the emulation thread
++// Frames start with their type:
++//   2 wifi: u8 packet type, u8 channel, 6 bytes transmitter, 6 bytes destination, data
++//   3 game (to the page): u64 title id (little endian), title in UTF-8
++//   10 joined (from the page): 6 bytes MAC address      11 left (from the page)
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <mutex>
++#include <set>
++#include <emscripten/em_js.h>
++#include "common/logging/log.h"
++#include "network/network.h"
++#include "network/room_member.h"
++
++// clang-format off
++EM_JS(void, gb3ds_net_send, (const unsigned char* data, int size), {
++    // A copy: the heap is shared memory, which cannot be transferred.
++    if (self.__gb3dsNetSend) self.__gb3dsNetSend(HEAPU8.slice(data, data + size));
++});
++// clang-format on
++
++namespace Network {
++
++namespace {
++enum Frame : u8 { FrameWifi = 2, FrameGame = 3, FrameJoined = 10, FrameLeft = 11 };
++constexpr std::size_t WifiHeaderSize = 1 + 1 + 1 + 6 + 6;
++
++// Written by the page: u32 size, then the frame, padded to 4 bytes. Positions count bytes and wrap.
++constexpr u32 RingSize = 256 * 1024;
++struct WebRing {
++    std::atomic<u32> write;
++    std::atomic<u32> read;
++    u32 size;
++    alignas(4) std::array<u8, RingSize> data;
++};
++WebRing web_ring{{0}, {0}, RingSize, {}};
++} // Anonymous namespace
++
++class RoomMember::RoomMemberImpl {
++public:
++    std::atomic<State> state{State::Idle};
++    std::string nickname;
++    std::string username;
++    MacAddress mac_address{};
++    MemberList member_information;
++    RoomInformation room_information{};
++    std::recursive_mutex callback_mutex;
++    std::set<CallbackHandle<WifiPacket>> wifi_callbacks;
++    std::set<CallbackHandle<State>> state_callbacks;
++
++    void SetState(State new_state) {
++        if (state.exchange(new_state) == new_state) {
++            return;
++        }
++        std::lock_guard lock(callback_mutex);
++        for (const auto& callback : std::set(state_callbacks)) {
++            (*callback)(new_state);
++        }
++    }
++
++    void Receive(const u8* data, std::size_t size) {
++        switch (data[0]) {
++        case FrameJoined:
++            if (size >= 1 + mac_address.size()) {
++                std::memcpy(mac_address.data(), data + 1, mac_address.size());
++                LOG_INFO(Network, "Joined a room as {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
++                         mac_address[0], mac_address[1], mac_address[2], mac_address[3],
++                         mac_address[4], mac_address[5]);
++                SetState(State::Joined);
++            }
++            break;
++        case FrameLeft:
++            LOG_INFO(Network, "Left the room");
++            SetState(State::Idle);
++            break;
++        case FrameWifi: {
++            if (size <= WifiHeaderSize || state != State::Joined ||
++                data[1] > static_cast<u8>(WifiPacket::PacketType::NodeMap)) {
++                break;
++            }
++            WifiPacket packet;
++            packet.type = static_cast<WifiPacket::PacketType>(data[1]);
++            packet.channel = data[2];
++            std::memcpy(packet.transmitter_address.data(), data + 3, 6);
++            std::memcpy(packet.destination_address.data(), data + 9, 6);
++            packet.data.assign(data + WifiHeaderSize, data + size);
++            if (packet.type == WifiPacket::PacketType::NodeMap) {
++                // The service trusts the entry count (u32 here, then 8 bytes per entry).
++                u32 count = 0;
++                if (packet.data.size() < sizeof(count)) {
++                    break;
++                }
++                std::memcpy(&count, packet.data.data(), sizeof(count));
++                if (count > (packet.data.size() - sizeof(count)) / 8) {
++                    break;
++                }
++            }
++            std::lock_guard lock(callback_mutex);
++            for (const auto& callback : std::set(wifi_callbacks)) {
++                (*callback)(packet);
++            }
++            break;
++        }
++        default:
++            break;
++        }
++    }
++};
++
++void* WebRingPointer() {
++    return &web_ring;
++}
++
++void WebPoll() {
++    u32 read = web_ring.read.load(std::memory_order_relaxed);
++    if (read == web_ring.write.load(std::memory_order_acquire)) [[likely]] {
++        return;
++    }
++    const auto member = GetRoomMember().lock();
++    std::vector<u8> frame;
++    const auto copy = [](u8* out, u32 position, u32 size) {
++        const u32 start = position % RingSize;
++        const u32 first = std::min(size, RingSize - start);
++        std::memcpy(out, web_ring.data.data() + start, first);
++        std::memcpy(out + first, web_ring.data.data(), size - first);
++    };
++    while (read != web_ring.write.load(std::memory_order_acquire)) {
++        u32 size = 0;
++        copy(reinterpret_cast<u8*>(&size), read, sizeof(size));
++        if (size == 0 || size > RingSize - sizeof(size)) {
++            LOG_ERROR(Network, "Damaged receive buffer, dropping it");
++            read = web_ring.write.load(std::memory_order_acquire);
++            web_ring.read.store(read, std::memory_order_release);
++            return;
++        }
++        frame.resize(size);
++        copy(frame.data(), read + sizeof(size), size);
++        read += sizeof(size) + ((size + 3) & ~3U);
++        web_ring.read.store(read, std::memory_order_release);
++        if (member) {
++            member->WebReceive(frame.data(), frame.size());
++        }
++    }
++}
++
++RoomMember::RoomMember() : room_member_impl{std::make_unique<RoomMemberImpl>()} {}
++RoomMember::~RoomMember() = default;
++
++void RoomMember::WebReceive(const u8* data, std::size_t size) {
++    room_member_impl->Receive(data, size);
++}
++
++RoomMember::State RoomMember::GetState() const {
++    return room_member_impl->state;
++}
++
++const RoomMember::MemberList& RoomMember::GetMemberInformation() const {
++    return room_member_impl->member_information;
++}
++
++const std::string& RoomMember::GetNickname() const {
++    return room_member_impl->nickname;
++}
++
++const std::string& RoomMember::GetUsername() const {
++    return room_member_impl->username;
++}
++
++const MacAddress& RoomMember::GetMacAddress() const {
++    return room_member_impl->mac_address;
++}
++
++RoomInformation RoomMember::GetRoomInformation() const {
++    return room_member_impl->room_information;
++}
++
++bool RoomMember::IsConnected() const {
++    return room_member_impl->state == State::Joined;
++}
++
++void RoomMember::SendWifiPacket(const WifiPacket& packet) {
++    std::vector<u8> frame(WifiHeaderSize + packet.data.size());
++    frame[0] = FrameWifi;
++    frame[1] = static_cast<u8>(packet.type);
++    frame[2] = packet.channel;
++    std::memcpy(frame.data() + 3, packet.transmitter_address.data(), 6);
++    std::memcpy(frame.data() + 9, packet.destination_address.data(), 6);
++    std::memcpy(frame.data() + WifiHeaderSize, packet.data.data(), packet.data.size());
++    gb3ds_net_send(frame.data(), static_cast<int>(frame.size()));
++}
++
++void RoomMember::SendGameInfo(const GameInfo& game_info) {
++    std::vector<u8> frame(1 + sizeof(u64) + game_info.name.size());
++    frame[0] = FrameGame;
++    std::memcpy(frame.data() + 1, &game_info.id, sizeof(u64));
++    std::memcpy(frame.data() + 1 + sizeof(u64), game_info.name.data(), game_info.name.size());
++    gb3ds_net_send(frame.data(), static_cast<int>(frame.size()));
++}
++
++// Joining, leaving, chat and moderation belong to the page.
++void RoomMember::Join(const std::string&, const std::string&, const char*, u16, u16,
++                      const MacAddress&, const std::string&, const std::string&) {}
++void RoomMember::Leave() {}
++void RoomMember::SendChatMessage(const std::string&) {}
++void RoomMember::SendModerationRequest(RoomMessageTypes, const std::string&) {}
++void RoomMember::RequestBanList() {}
++
++RoomMember::CallbackHandle<WifiPacket> RoomMember::BindOnWifiPacketReceived(
++    std::function<void(const WifiPacket&)> callback) {
++    std::lock_guard lock(room_member_impl->callback_mutex);
++    auto handle = std::make_shared<std::function<void(const WifiPacket&)>>(std::move(callback));
++    room_member_impl->wifi_callbacks.insert(handle);
++    return handle;
++}
++
++RoomMember::CallbackHandle<RoomMember::State> RoomMember::BindOnStateChanged(
++    std::function<void(const State&)> callback) {
++    std::lock_guard lock(room_member_impl->callback_mutex);
++    auto handle = std::make_shared<std::function<void(const State&)>>(std::move(callback));
++    room_member_impl->state_callbacks.insert(handle);
++    return handle;
++}
++
++template <>
++void RoomMember::Unbind(CallbackHandle<WifiPacket> handle) {
++    std::lock_guard lock(room_member_impl->callback_mutex);
++    room_member_impl->wifi_callbacks.erase(handle);
++}
++
++template <>
++void RoomMember::Unbind(CallbackHandle<State> handle) {
++    std::lock_guard lock(room_member_impl->callback_mutex);
++    room_member_impl->state_callbacks.erase(handle);
++}
++
++} // namespace Network
 diff --git a/src/video_core/CMakeLists.txt b/src/video_core/CMakeLists.txt
 index 528072c9a..3298f946e 100644
 --- a/src/video_core/CMakeLists.txt

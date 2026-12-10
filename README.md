@@ -60,6 +60,8 @@ The full development log, with benchmarks, problems found and fixes, is in Itali
   Capture stays local and stops when disabled or the page closes. One physical camera supplies all
   virtual cameras; stereoscopic capture and camera effects are not supported. Availability depends
   on browser support and a secure context (HTTPS or localhost).
+- **Multiplayer:** 3DS local wireless between browsers, directly (GitHub Pages) or through the
+  included server. See [docs/MULTIPLAYER.md](docs/MULTIPLAYER.md).
 - **Shader warm-up (WebGL):** on contexts exposing `KHR_parallel_shader_compile`, all cached
   shaders from previous web sessions are queued and warmed up in small, bounded batches during
   rendering. For any new shader, including small draws such as copies and UI quads, the draw is

@@ -1,0 +1,10 @@
+{
+  "name": "gaemboy-3ds-web-server",
+  "private": true,
+  "description": "Serves the emulator and runs its multiplayer rooms",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": { "node": ">=22.7" },
+  "scripts": { "start": "node server.mjs" },
+  "dependencies": { "ws": "^8.18.0" }
+}

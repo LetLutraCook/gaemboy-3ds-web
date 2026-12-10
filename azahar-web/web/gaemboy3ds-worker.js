@@ -1,9 +1,9 @@
 // Hosts the Emscripten module in a dedicated worker so the user's game file can be mounted with
 // WORKERFS: the core reads it lazily (FileReaderSync on slices), nothing is copied into memory or
 // uploaded anywhere. Saves live in IDBFS (IndexedDB) and are flushed periodically.
-import createGaemboy3DS from './gaemboy3ds.js?v=29';
-import { createSaveArchive } from './gaemboy3ds-archive.js?v=29';
-const ASSET_VERSION = '29';
+import createGaemboy3DS from './gaemboy3ds.js?v=30';
+import { createSaveArchive } from './gaemboy3ds-archive.js?v=30';
+const ASSET_VERSION = '30';
 
 const SAVES = '/gaemboy/3ds/saves';
 // libctru homebrew only start NDSP if sdmc:/3ds/dspfirm.cdc exists; Azahar's HLE DSP ignores
@@ -14,6 +14,8 @@ const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
 const SLOT_COUNT = 3;
 
 const post = (type, data = {}, transfer) => self.postMessage({ type, ...data }, transfer);
+// Multiplayer frames from the emulated console (EM_JS in src/network/room_member_web.cpp).
+self.__gb3dsNetSend = (frame) => self.postMessage({ type: 'net', frame }, [frame.buffer]);
 let mod = null;
 let gameKey = '';
 let storageError = null;
@@ -324,7 +326,8 @@ const loop = {
   timerPending: false,
   stopped: false, // set when the WebGL context is lost: frames can no longer be drawn
   // Shared with the page: [canvas commits, mode (1 = vsync), refresh interval in µs, locked,
-  // page refresh counter (written by the page)]
+  // page refresh counter (written by the page), 1 while the page wants the emulation to wait for
+  // another player, odd while a frame runs]
   stats: new Int32Array(new SharedArrayBuffer(32)),
 };
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
@@ -353,7 +356,9 @@ function runOneFrame() {
   const t0 = performance.now();
   const gl0 = { ...perf.gl };
   const file0 = perf.file;
+  Atomics.add(loop.stats, 6, 1);
   loop.m._gb3ds_run_frame();
+  Atomics.add(loop.stats, 6, 1);
   const work = performance.now() - t0;
   loop.lastWork = work;
   loop.workAvg = loop.workAvg ? loop.workAvg * 0.9 + work * 0.1 : work;
@@ -403,6 +408,14 @@ function scheduleTimer() {
 function tick() {
   loop.timerPending = false;
   if (loop.stopped) return;
+  if (Atomics.load(loop.stats, 5) === 1) {
+    Atomics.wait(loop.stats, 5, 1, 50); // short, so that messages are still handled
+    loop.deadline = performance.now();
+    loop.seenRefresh = Atomics.load(loop.stats, 4);
+    loop.lastCommit = 0;
+    scheduleTimer();
+    return;
+  }
   if (loop.mode === 'vsync') vsyncTick();
   else timerTick();
   scheduleTimer();
@@ -873,6 +886,7 @@ self.onmessage = async ({ data }) => {
       romName,
       romSize: file.size,
       loopStats: loop.stats,
+      netRing: mod._gb3ds_net_ring?.(),
     });
     if (!storageError && Atomics.load(new Int32Array(mod.wasmMemory.buffer), mod._gb3ds_state() >> 2) === 2) {
       try {

@@ -11,8 +11,9 @@ const OFF = {
 };
 import {
   forgetRootHandle, gamesFromFileList, loadRootHandle, metadataOf, openGame, saveRootHandle, scanDirectoryHandle,
-} from './gaemboy3ds-library.js?v=29';
-import { bindTouchControls } from './gaemboy3ds-touch.js?v=29';
+} from './gaemboy3ds-library.js?v=30';
+import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=30';
+import { bindTouchControls } from './gaemboy3ds-touch.js?v=30';
 
 const STATE_SIZE = 372;
 const STATUS = ['avvio', 'caricamento…', 'in esecuzione', 'errore'];
@@ -112,7 +113,31 @@ if (!crossOriginIsolated) {
   notice('La pagina non è cross-origin isolated (servono header COOP/COEP): i thread WASM non possono partire.', 'bad');
 }
 
+// Two linked consoles must run at the same speed and cannot jump back in time.
 let worker = null;
+let roomNotice = 0;
+const multiplayer = createMultiplayer($('multiplayer'), {
+  log,
+  notice(text, kind) {
+    notice(text, kind);
+    clearTimeout(roomNotice);
+    if (worker && kind !== 'bad') {
+      roomNotice = setTimeout(() => { if ($('notice').textContent === text) $('notice').hidden = true; }, 5000);
+    }
+  },
+  onJoined() {
+    writeI('throttle', 1);
+    $('throttle').textContent = 'Velocità: 60 fps';
+    $('throttle').disabled = true;
+    refreshFeatureControls();
+  },
+  onLeft() {
+    $('throttle').disabled = false;
+    refreshFeatureControls();
+  },
+});
+bench.multiplayer = multiplayer;
+
 let memory = null;
 let base = 0;
 let cameraBuffer = 0;
@@ -144,6 +169,7 @@ function refreshFeatureControls() {
   const selected = slots.find((slot) => slot.slot === Number($('state-slot').value));
   $('state-save').disabled = !selected;
   $('state-load').disabled = $('state-delete').disabled = !selected?.exists;
+  if (multiplayer.active) $('state-load').disabled = true;
   $('camera-facing').disabled = !!cameraStream;
 }
 
@@ -250,7 +276,7 @@ async function ensureAudio() {
   if (audioCtx) return;
   try {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
-    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=29');
+    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=30');
     audioNode = new AudioWorkletNode(audioCtx, 'gaemboy3ds-audio', { outputChannelCount: [2] });
     audioNode.connect(audioCtx.destination);
     audioNode.port.onmessage = ({ data }) => { if (data.type === 'stats') bench.audio = data; };
@@ -278,7 +304,7 @@ function boot(file) {
   $('rom-info').textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB · letto in locale, nessun upload`;
   log(`Avvio ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
   const t0 = performance.now();
-  worker = new Worker('./gaemboy3ds-worker.js?v=29', { type: 'module' });
+  worker = new Worker('./gaemboy3ds-worker.js?v=30', { type: 'module' });
   $('selection-view').hidden = $('selection-footer').hidden = true;
   $('game-view').hidden = false;
   document.body.classList.add('playing');
@@ -338,6 +364,9 @@ function boot(file) {
         $('s-saves').textContent = data.ok ? `ok ${new Date().toLocaleTimeString()}` : `errore: ${data.error}`;
         if (!data.ok) notice(`Impossibile conservare i salvataggi nel browser: ${data.error}`, 'bad');
         break;
+      case 'net':
+        multiplayer.fromEmulator(data.frame);
+        break;
       case 'ready':
         memory = data.memory;
         base = data.state;
@@ -357,6 +386,7 @@ function boot(file) {
         initAudio();
         requestAnimationFrame(frame);
         setInterval(updateStats, 250);
+        if (data.netRing && readI('status') === 2) multiplayer.attach(memory, data.netRing, loopStats);
         break;
       default:
         break;
@@ -650,7 +680,7 @@ function updateStats() {
 // emulator thread is stuck — a frame counter that stops while "running" means a freeze.
 const watchdog = { frames: -1, since: 0, reported: false };
 function checkFreeze(status, frames, now) {
-  if (status !== 2 || frames !== watchdog.frames) {
+  if (status !== 2 || frames !== watchdog.frames || multiplayer.held) {
     if (watchdog.reported && status === 2) {
       log(`[watchdog] l'emulazione è ripartita (frame ${frames})`);
       notice('L\'emulazione è ripartita.', 'info');
@@ -1122,7 +1152,7 @@ async function startMicrophone() {
   microphoneStream = stream;
   try {
     microphoneContext = new AudioContext({ latencyHint: 'interactive' });
-    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=29');
+    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=30');
     if (!pageActive) throw new Error('Pagina chiusa.');
     microphoneBuffer = new SharedArrayBuffer(12 + 65536 * 2);
     microphoneNode = new AudioWorkletNode(microphoneContext, 'gaemboy3ds-microphone', {

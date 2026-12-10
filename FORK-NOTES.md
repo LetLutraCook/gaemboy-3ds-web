@@ -6,6 +6,7 @@ compiled to WebAssembly) with work aimed at full-speed play in Safari on iPad:
 - graphics: fewer WebGL calls per frame, CPU-side index expansion, lighting/fog lookup tables moved
   to a texture pool (iPad NSMB2 world map: 43 fps -> 60 fps), startup shader warm-up;
 - per-frame timing (`?timing=2`) and device reports (`?report=1`);
+- multiplayer over the internet for games with local wireless play ([docs/MULTIPLAYER.md](docs/MULTIPLAYER.md));
 - touch controls, screen layout and audio fixes in the page;
 - `win-scripts/`: Windows build, local HTTPS/LAN test servers and automated Edge test scripts.
   `win-scripts/CHANGES.txt` is the running change log with measurements.

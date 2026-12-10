@@ -127,3 +127,8 @@ New 3DS skin, status pill, audio on slow devices:
   keeps its own slot in one texture (--lut=3, default). Games switch tables between draws by rewriting them,
   and each switch used to send all 25 tables (56 KB) again; now a known table only changes an offset.
   Browser GPU-process CPU on the NSMB2 title screen: 5.5 -> 4.0 s per 30 s. ?lut=2 selects the old way.
+- Multiplayer (2026-12-10, asset version 30): local wireless between browsers. src/network/room_member_web.cpp
+  (new), network/{network,room_member}.h, network.cpp, CMakeLists.txt, core/core.cpp, hle/service/nwm/nwm_uds.{h,cpp},
+  web/gaemboy3ds-{room,net,multiplayer}.js, server/. Direct WebRTC on GitHub Pages, WebSocket relay with server/.
+  Tested with NSMB2 co-op both ways (docs/MULTIPLAYER.md). Players wait for one whose emulator is stuck: a 6 s
+  shader compile in one browser used to end the other's game with "Wireless communication has been interrupted".

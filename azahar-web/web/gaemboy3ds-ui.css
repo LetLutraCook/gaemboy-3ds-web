@@ -314,3 +314,12 @@ body.split-pad .pad-right { grid-column: 3; }
 .cheat-item pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
 #menu-status:empty, #feature-status:empty { display: none; }
 #feature-status, #menu-status { margin-bottom: 8px; font-size: .85rem; }
+
+/* multiplayer section of the menu */
+.mp-row { display: flex; gap: 8px; }
+.mp-row input { flex: 1; min-width: 0; text-transform: uppercase; letter-spacing: .12em; }
+.mp-code-line { margin: 0 0 6px; }
+#mp-room { font-size: 1.6rem; letter-spacing: .18em; -webkit-user-select: text; user-select: text; }
+#mp-ping { color: #9aa0a6; font-size: .85rem; }
+#mp-members { margin: 0 0 10px; padding-left: 20px; font-size: .9rem; overflow-wrap: anywhere; }
+#mp-status { font-size: .85rem; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }

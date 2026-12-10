@@ -1,0 +1,1 @@
+const b=[...document.querySelectorAll('button')].find(x=>/Menu/.test(x.textContent)&&x.offsetParent);b.click(); await new Promise(r=>setTimeout(r,500)); const d=document.getElementById('multiplayer'); d.open=true; d.scrollIntoView({block:'center'}); return 1

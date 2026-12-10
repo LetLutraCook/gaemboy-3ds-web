@@ -8,7 +8,7 @@ git ls-files --others --exclude-standard src | xargs -r git add -N 2>/dev/null
 git diff --ignore-submodules=all > ../../azahar-web/patches/azahar.patch 2>/dev/null
 cd $R
 MSYS_NO_PATHCONV=1 robocopy 'C:\Users\lutra\git\baselines\win-scripts' 'C:\Users\lutra\git\baselines\gaemboy-3ds-web\win-scripts' /MIR /XD lan-cert reports node_modules /XF '*.log' '*.output' .mark > /dev/null || [ $? -lt 8 ]
-git add -A azahar-web win-scripts
+git add -A azahar-web win-scripts server docs README.md FORK-NOTES.md .gitignore .dockerignore
 git status --short
 git diff --cached --name-only | grep -iE 'lan-cert|reports/|\.log$|\.3ds$|\.pem$|\.key$' && { echo 'refusing: private file staged'; exit 1; }
 git commit -q -F "$1"

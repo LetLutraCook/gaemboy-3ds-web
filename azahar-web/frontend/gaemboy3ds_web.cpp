@@ -35,6 +35,7 @@
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/cam/cam.h"
 #include "libretro.h"
+#include "network/network.h"
 
 struct retro_microphone {
     std::atomic<bool> active{false};
@@ -790,6 +791,11 @@ EMSCRIPTEN_KEEPALIVE int gb3ds_cheat_clear() {
 
 } // extern "C"
 
+// Ring buffer the page writes received multiplayer frames to (src/network/room_member_web.cpp).
+extern "C" EMSCRIPTEN_KEEPALIVE void* gb3ds_net_ring() {
+    return Network::WebRingPointer();
+}
+
 int main(int argc, char** argv) {
     const char* rom = argc > 1 ? argv[1] : "/rom/game.3dsx";
     g_state.fb_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(g_fb.data()));
@@ -850,6 +856,7 @@ int main(int argc, char** argv) {
 
     Camera::RegisterFactory("web", std::make_unique<WebCameraFactory>());
     Settings::values.camera_name.fill("web");
+    Network::Init(); // before the core: the wireless service looks for the room member
     retro_set_environment(EnvironmentCb);
     retro_set_video_refresh(VideoRefreshCb);
     retro_set_audio_sample_batch(AudioBatchCb);

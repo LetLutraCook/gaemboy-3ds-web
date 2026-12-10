@@ -1,0 +1,2 @@
+const a=window.__gb3ds.multiplayer.stats; const i=a.in,o=a.out; const f=()=>parseInt(document.getElementById('s-frames').textContent); const f0=f(),t=performance.now(); await new Promise(r=>setTimeout(r,8000)); const s=(performance.now()-t)/1000;
+return { emulatedFps: +((f()-f0)/s).toFixed(1), framesInPerSec: Math.round((a.in-i)/s), outPerSec: Math.round((a.out-o)/s), dropped:a.dropped, pingMs:+(a.ping||0).toFixed(1) };
