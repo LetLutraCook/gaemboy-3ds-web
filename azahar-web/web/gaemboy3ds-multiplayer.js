@@ -1,9 +1,9 @@
 // The Multiplayer section of the menu, and the link between a room (gaemboy3ds-net.js) and the
 // emulator: frames from the game come from the worker, frames for it go into a ring buffer in the
 // shared memory (layout: WebRing in src/network/room_member_web.cpp).
-import { Session, loadConfig } from './gaemboy3ds-net.js?v=32';
-import { lockstep } from './gaemboy3ds-lockstep.js?v=32';
-import { T, cleanCode } from './gaemboy3ds-room.js?v=32';
+import { Session, loadConfig } from './gaemboy3ds-net.js?v=33';
+import { lockstep } from './gaemboy3ds-lockstep.js?v=33';
+import { T, cleanCode } from './gaemboy3ds-room.js?v=33';
 
 const JOINED = 10;
 const LEFT = 11;

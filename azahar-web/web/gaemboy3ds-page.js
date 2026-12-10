@@ -11,9 +11,9 @@ const OFF = {
 };
 import {
   forgetRootHandle, gamesFromFileList, loadRootHandle, metadataOf, openGame, saveRootHandle, scanDirectoryHandle,
-} from './gaemboy3ds-library.js?v=32';
-import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=32';
-import { bindTouchControls } from './gaemboy3ds-touch.js?v=32';
+} from './gaemboy3ds-library.js?v=33';
+import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=33';
+import { bindTouchControls } from './gaemboy3ds-touch.js?v=33';
 
 const STATE_SIZE = 372;
 const STATUS = ['starting', 'loading…', 'running', 'error'];
@@ -89,7 +89,7 @@ setInterval(() => {
   logEl.textContent = logLines.join('\n');
   logEl.scrollTop = logEl.scrollHeight;
 }, 500);
-// Italian hints for the core messages a user hits with real game dumps.
+// Hints for the core messages a user hits with real game dumps.
 const HINTS = [
   [/encrypted/i, 'The game is encrypted: Azahar needs a decrypted dump of your cartridge (e.g. GodMode9 → "Decrypt").'],
   [/obtain loader|not supported|invalid format/i, 'Format not recognised: use a decrypted .3ds/.cci/.cxi/.app or a .3dsx homebrew (.cia files have to be installed first).'],
@@ -97,12 +97,20 @@ const HINTS = [
   [/system archive/i, 'The game needs 3DS system files that are not included.'],
   [/ROM metadata/i, 'The file does not look like a valid 3DS game (damaged, cut short or for another system).'],
 ];
-function notice(text, kind = 'info') {
+// While a game runs, alerts are small, close when tapped and go away by themselves; those that end
+// the game (sticky) stay until closed.
+let worker = null;
+let noticeTimer = 0;
+const hideNotice = () => { clearTimeout(noticeTimer); $('notice').hidden = true; };
+$('notice').addEventListener('click', hideNotice);
+function notice(text, kind = 'info', sticky = false) {
   const hint = HINTS.find(([re]) => re.test(text));
   if (hint) text = `${text} — ${hint[1]}`;
   $('notice').hidden = false;
   $('notice').className = kind;
   $('notice').textContent = text;
+  clearTimeout(noticeTimer);
+  if (worker && !sticky) noticeTimer = setTimeout(hideNotice, kind === 'bad' ? 8000 : 4000);
   if (gameMenu.open && kind === 'bad') $('menu-status').textContent = text;
 }
 
@@ -114,17 +122,9 @@ if (!crossOriginIsolated) {
 }
 
 // Two linked consoles must run at the same speed and cannot jump back in time.
-let worker = null;
-let roomNotice = 0;
 const multiplayer = createMultiplayer($('multiplayer'), {
   log,
-  notice(text, kind) {
-    notice(text, kind);
-    clearTimeout(roomNotice);
-    if (worker && kind !== 'bad') {
-      roomNotice = setTimeout(() => { if ($('notice').textContent === text) $('notice').hidden = true; }, 5000);
-    }
-  },
+  notice,
   onJoined() {
     writeI('throttle', 1);
     $('throttle').textContent = 'Speed: 60 fps';
@@ -276,7 +276,7 @@ async function ensureAudio() {
   if (audioCtx) return;
   try {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
-    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=32');
+    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=33');
     audioNode = new AudioWorkletNode(audioCtx, 'gaemboy3ds-audio', { outputChannelCount: [2] });
     audioNode.connect(audioCtx.destination);
     audioNode.port.onmessage = ({ data }) => { if (data.type === 'stats') bench.audio = data; };
@@ -304,7 +304,7 @@ function boot(file) {
   $('rom-info').textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB · read locally, nothing uploaded`;
   log(`Starting ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
   const t0 = performance.now();
-  worker = new Worker('./gaemboy3ds-worker.js?v=32', { type: 'module' });
+  worker = new Worker('./gaemboy3ds-worker.js?v=33', { type: 'module' });
   $('selection-view').hidden = $('selection-footer').hidden = true;
   $('game-view').hidden = false;
   document.body.classList.add('playing');
@@ -321,7 +321,7 @@ function boot(file) {
     $('game-status').textContent = 'Error: open the Menu to change game.';
     resetInput();
     $('touch-controls').disabled = true;
-    notice(`The emulator worker stopped: ${msg}`, 'bad');
+    notice(`The emulator worker stopped: ${msg}`, 'bad', true);
     failRequests(`Worker stopped: ${msg}`);
   };
   worker.onmessageerror = () => {
@@ -337,7 +337,7 @@ function boot(file) {
         break;
       case 'error':
         $('game-status').textContent = 'Loading failed: open the Menu to change game.';
-        notice(`Error loading the module: ${data.message}`, 'bad');
+        notice(`Error loading the module: ${data.message}`, 'bad', true);
         log(`[error] ${data.message}`);
         failRequests(data.message);
         break;
@@ -347,7 +347,7 @@ function boot(file) {
       case 'context-lost':
         bench.contextLost = (bench.contextLost || 0) + 1;
         notice('The graphics stopped (WebGL context lost). Reload the page to continue: ' +
-          'your in-game saves are safe.', 'bad');
+          'your in-game saves are safe.', 'bad', true);
         break;
       case 'response': {
         const request = pendingRequests.get(data.id);
@@ -373,7 +373,7 @@ function boot(file) {
         loopStats = data.loopStats || null;
         cameraBuffer = data.cameraBuffer;
         if (data.stateSize !== STATE_SIZE) {
-          notice(`Shared struct mismatch (${data.stateSize} B, expected ${STATE_SIZE}): rebuild.`, 'bad');
+          notice(`Shared struct mismatch (${data.stateSize} B, expected ${STATE_SIZE}): rebuild.`, 'bad', true);
           return;
         }
         log(`WASM module ready in ${(performance.now() - t0).toFixed(0)} ms`);
@@ -586,7 +586,12 @@ function updateStatusPill(status, speed) {
     const compiling = readI('shaderCompiling');
     if (speed >= 90) pill.slowSince = 0;
     else if (!pill.slowSince) pill.slowSince = now;
-    if (total > 0 && done < total) {
+    const stuck = watchdog.reported && !bench.contextLost ? Math.round((now - watchdog.since) / 1000) : 0;
+    if (stuck) {
+      // No banner over the game: this usually ends by itself when a big shader is ready.
+      text = `${compiling > 0 ? 'Waiting for shaders' : 'Not responding'} · ${stuck} s`;
+      tone = 'slow';
+    } else if (total > 0 && done < total) {
       text = 'Shader'; // warm-up of this game's known shaders
       progress = done / total;
       count = `${done}/${total}`;
@@ -615,6 +620,7 @@ function updateStatusPill(status, speed) {
   }
 }
 
+let loadFailed = false;
 function updateStats() {
   const status = readI('status');
   refreshFeatureControls();
@@ -668,11 +674,14 @@ function updateStats() {
       lastCoreMsg = { text: msg, repeats: 0 };
       log(`[core] ${msg}`);
       if (!bench.contextLost) {
-        notice(msg, status === 3 || /encrypt|fail|error|unable|not supported/i.test(msg) ? 'bad' : 'info');
+        notice(msg, status === 3 || /encrypt|fail|error|unable|not supported/i.test(msg) ? 'bad' : 'info', status === 3);
       }
     }
   }
-  if (status === 3 && $('notice').hidden) notice('The core could not load the file (Menu → Advanced).', 'bad');
+  if (status === 3 && !loadFailed) {
+    loadFailed = true;
+    if ($('notice').hidden) notice('The core could not load the file (Menu → Advanced).', 'bad', true);
+  }
   bench.frames.push({ t: elapsed, frames, fps, avgMs, audioSeconds: audio / AUDIO_HZ, status });
   if (bench.frames.length > 4000) bench.frames.splice(0, bench.frames.length - 4000);
   checkFreeze(status, frames, now);
@@ -685,7 +694,6 @@ function checkFreeze(status, frames, now) {
   if (status !== 2 || frames !== watchdog.frames || multiplayer.held) {
     if (watchdog.reported && status === 2) {
       log(`[watchdog] emulation resumed (frame ${frames})`);
-      notice('Emulation resumed.', 'info');
     }
     watchdog.frames = frames;
     watchdog.since = now;
@@ -695,7 +703,6 @@ function checkFreeze(status, frames, now) {
   if (!watchdog.reported && now - watchdog.since > 5000 && !document.hidden) {
     watchdog.reported = true;
     log(`[watchdog] no frames for ${((now - watchdog.since) / 1000).toFixed(1)} s (stopped at ${frames})`);
-    notice(`Emulation seems stuck (stopped at frame ${frames}). Open Menu → Advanced to download the log.`, 'bad');
   }
 }
 
@@ -1155,7 +1162,7 @@ async function startMicrophone() {
   microphoneStream = stream;
   try {
     microphoneContext = new AudioContext({ latencyHint: 'interactive' });
-    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=32');
+    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=33');
     if (!pageActive) throw new Error('Page closed.');
     microphoneBuffer = new SharedArrayBuffer(12 + 65536 * 2);
     microphoneNode = new AudioWorkletNode(microphoneContext, 'gaemboy3ds-microphone', {

@@ -1,0 +1,1 @@
+return {v:[...document.scripts].map(s=>s.src).join(),lang:document.documentElement.lang,lost:!!window.__gb3ds.contextLost,notice:document.getElementById('notice').hidden?'':document.getElementById('notice').textContent}

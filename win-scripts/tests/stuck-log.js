@@ -1,0 +1,1 @@
+const g=window.__gb3ds; return {frame:g.frame(),pill:document.getElementById('status-pill').textContent.trim(),log:g.logHistory.filter(l=>/watchdog|slow call|shader-time|context|hold\]/.test(l)).map(l=>l.replace(/Render.OpenGL <Info> \S+ /,'').slice(0,150)).slice(-45)};
