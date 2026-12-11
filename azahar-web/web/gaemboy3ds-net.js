@@ -4,7 +4,7 @@
 //       with WebRTC. A PeerJS-compatible broker only introduces them to each other.
 //   { "mode": "server", "url": "multiplayer" }   a WebSocket to server/server.mjs (relative to the
 //       page, or a full wss:// address), which runs the rooms and relays everything.
-import { Lobby, MAX_LOBBY_MESSAGE, PROTOCOL, Room, T, decode, encode, isPrivateAddress, networkOf, randomCode } from './gaemboy3ds-room.js?v=35';
+import { PROTOCOL, Room, T, decode, encode, isPrivateAddress, networkOf, randomCode } from './gaemboy3ds-room.js?v=36';
 
 const CONNECT_TIMEOUT_MS = 20000;
 const PEER_PREFIX = 'gaemboy3ds-';
@@ -34,6 +34,7 @@ class Broker {
     this.id = id;
     this.token = randomCode(10);
     this.handlers = new Set();
+    this.backlog = []; // messages from before there was a handler
     this.closed = false;
   }
 
@@ -50,6 +51,7 @@ class Broker {
         if (message.type === 'OPEN') ok(this);
         else if (message.type === 'ID-TAKEN') fail(new NetError('taken'));
         else if (message.type === 'ERROR' || message.type === 'INVALID-KEY') fail(new NetError('broker'));
+        else if (!this.handlers.size) this.backlog.push(message);
         else for (const handler of this.handlers) handler(message);
       };
       ws.onclose = () => {
@@ -172,25 +174,42 @@ async function hostPeers(config, { onFrame, onClose }) {
       if (err.reason !== 'taken' || attempt >= 3) throw err;
     }
   }
+  return hostRoom(broker, config, code, { onFrame, onClose }).seat;
+}
+
+// Runs a room in this page. The seat is the hosting player's own, without a network in between.
+// With lingers, the room goes on without that player for as long as others are in it.
+function hostRoom(broker, config, code, { onFrame, onClose, allow }, lingers = false) {
   broker.keep = true;
   const room = new Room(code);
-  const links = answerPeers(broker, config, (link) => room.connect(link));
-  const pruning = setInterval(() => room.prune(), 10000);
-  let seat;
+  const links = answerPeers(broker, config, (link) => room.connect(link), allow);
+  let left = false;
   const close = () => {
     clearInterval(pruning);
     broker.close();
     for (const link of [...links.values()]) link.close();
   };
-  // The player who hosts is a member like the others, without a network in between.
-  seat = room.connect({ send: (frame) => onFrame(frame), close: () => { close(); onClose(); } });
-  return { send: (frame) => seat.receive(frame), close: () => { seat.close(); close(); } };
+  const pruning = setInterval(() => {
+    room.prune();
+    if (left && !room.members.size) close();
+  }, 5000);
+  const own = room.connect({ send: (frame) => onFrame(frame), close: () => { close(); onClose(); } });
+  const seat = {
+    send: (frame) => own.receive(frame),
+    close: () => {
+      if (left) return;
+      left = true;
+      own.close();
+      if (!lingers || !room.members.size) close();
+    },
+  };
+  return { room, seat };
 }
 
 // Takes the connections of everyone who calls this broker id; connect(link) gives each its seat.
 function answerPeers(broker, config, connect, allow) {
   const links = new Map();
-  broker.handlers.add((message) => {
+  const handler = (message) => {
     if (!message.src || !message.payload) return;
     let link = links.get(message.src);
     if (!link) {
@@ -206,7 +225,9 @@ function answerPeers(broker, config, connect, allow) {
       links.set(message.src, link);
     }
     link.handle(message).catch(() => link.close());
-  });
+  };
+  broker.handlers.add(handler);
+  broker.backlog.splice(0).forEach(handler);
   return links;
 }
 
@@ -244,10 +265,11 @@ async function joinPeer(config, code, { onFrame, onClose, allow }, ms = CONNECT_
   return { send: (frame) => link.send(frame), close: () => link.close() };
 }
 
-async function joinServer(config, code, { onFrame, onClose }) {
+async function joinServer(config, { code, nearby }, { onFrame, onClose }) {
   const url = new URL(config.url, location.href);
   url.protocol = url.protocol.replace('http', 'ws');
-  if (code) url.searchParams.set('room', code);
+  if (nearby) url.searchParams.set('nearby', '1');
+  else if (code) url.searchParams.set('room', code);
   const ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
   let opened = false;
@@ -260,18 +282,13 @@ async function joinServer(config, code, { onFrame, onClose }) {
 }
 
 // ---------------------------------------------------------------- nearby
-// Players on the same network find each other without a code. With a server of ours, it groups them
-// by address. Without one, the pages learn the address their network has on the internet, and the
-// first page takes a broker id made from it and runs the Lobby; the others connect to that page.
-const NEARBY_SLOTS = 3; // another id if an unreachable device (other network, same address) has the first
+// Like consoles in the same place: everyone on one network whose game uses local wireless is in one
+// room, without a code. With a server of ours, it groups them by address. Without one, the pages learn
+// the address their network has on the internet, and the first page takes a broker id made from it and
+// runs the room; the others connect to that page.
+const NEARBY_SLOTS = 3; // other ids, for when a device that cannot be reached has the first
 const NEARBY_JOIN_MS = 8000;
-const NEARBY_ME_MS = 6000;
 const NEARBY_AGAIN_MS = 30000;
-const pack = (message) => new TextEncoder().encode(JSON.stringify(message));
-const unpack = (frame) => {
-  if (frame.length > MAX_LOBBY_MESSAGE * 8) return null;
-  try { return JSON.parse(new TextDecoder().decode(frame)); } catch { return null; }
-};
 
 async function publicNetwork(ice) {
   if (!globalThis.RTCPeerConnection) throw new NetError('webrtc');
@@ -299,136 +316,38 @@ async function publicNetwork(ice) {
 
 async function nearbyId(network) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`gaemboy3ds nearby ${network}`)));
-  return `near1-${[...bytes.subarray(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+  return `near2-${[...bytes.subarray(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-// Events: onList(players, you), onAsk(id), onCancel(id), onAnswer(id, code or null),
-// onState('searching' | 'on' | a NetError reason).
-export class Nearby {
-  constructor(events) {
-    this.events = events;
-    this.card = { name: '', game: '', players: 0 };
-  }
-
-  start() {
-    this.beat = setInterval(() => this.#send({ t: 'me', ...this.card }), NEARBY_ME_MS);
-    this.#run();
-  }
-
-  // Keeps this page in the lobby of its network until stop(), whoever runs it.
-  async #run() {
-    while (!this.stopped) {
-      this.events.onState('searching');
-      let wait = 2000 + Math.random() * 2000; // not all at once when the one who ran the lobby leaves
-      try {
-        const config = await loadConfig();
-        const ended = new Promise((ok) => { this.ended = ok; });
-        const hooks = { onMessage: (message) => this.#message(message), onClose: () => this.ended() };
-        this.transport = config.mode === 'server' ? await this.#server(config, hooks) : await this.#peers(config, hooks);
-        if (this.stopped) { this.transport.close(); return; }
-        this.#send({ t: 'me', ...this.card });
-        this.events.onState('on');
-        await ended;
-      } catch (err) {
-        if (this.stopped) return;
-        this.events.onState(err.reason || 'lost');
-        wait = 10000;
-      }
-      this.transport?.close();
-      this.transport = null;
-      if (this.stopped) return;
-      this.events.onList([], null);
-      await new Promise((ok) => setTimeout(ok, wait));
-    }
-  }
-
-  async #server(config, { onMessage, onClose }) {
-    const url = new URL(config.nearby || 'nearby', new URL(config.url, location.href));
-    url.protocol = url.protocol.replace('http', 'ws');
-    const ws = new WebSocket(url);
-    ws.onmessage = ({ data }) => { try { onMessage(JSON.parse(data)); } catch { /* not ours */ } };
-    await timeout(new Promise((ok, fail) => {
-      ws.onopen = ok;
-      ws.onclose = () => { fail(new NetError('server')); onClose(); };
-    }), 'server').catch((err) => { ws.close(); throw err; });
-    return { send: (message) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message)); }, close: () => ws.close() };
-  }
-
-  async #peers(config, hooks) {
-    const network = await publicNetwork(config.ice);
-    const allow = (address) => /\.local$/i.test(address) || isPrivateAddress(address) || networkOf(address) === network;
-    const id = await nearbyId(network);
-    const link = { onFrame: (frame) => hooks.onMessage(unpack(frame)), onClose: hooks.onClose, allow };
-    let problem;
-    for (let slot = 0; slot < NEARBY_SLOTS && !this.stopped; slot++) {
-      const broker = new Broker(config, `${PEER_PREFIX}${id}-${slot}`);
-      try {
-        await timeout(broker.open(), 'broker');
-        return this.#host(broker, config, allow, slot, hooks);
-      } catch (err) {
-        broker.close();
-        if (err.reason !== 'taken') throw err;
-      }
-      try {
-        const joined = await joinPeer(config, `${id}-${slot}`, link, NEARBY_JOIN_MS);
-        return { send: (message) => joined.send(pack(message)), close: joined.close };
-      } catch (err) {
-        if (err.reason === 'broker' || err.reason === 'webrtc') throw err;
-        problem = err;
-      }
-    }
-    throw problem || new NetError('lost');
-  }
-
-  #host(broker, config, allow, slot, { onMessage, onClose }) {
-    broker.keep = true;
-    const lobby = new Lobby();
-    const links = answerPeers(broker, config, (link) => {
-      const seat = lobby.connect({ send: (message) => link.send(pack(message)), close: () => link.close() });
-      return { receive: (frame) => seat.receive(unpack(frame)), close: seat.close };
-    }, allow);
-    let seat;
-    const close = () => {
-      clearInterval(pruning);
-      clearInterval(again);
+async function nearbyPeers(config, hooks) {
+  const network = await publicNetwork(config.ice);
+  const allow = (address) => /\.local$/i.test(address) || isPrivateAddress(address) || networkOf(address) === network;
+  const id = await nearbyId(network);
+  let mine = null; // the first free id, held while looking at the others
+  let problem;
+  for (let slot = 0; slot < NEARBY_SLOTS; slot++) {
+    const broker = new Broker(config, `${PEER_PREFIX}${id}-${slot}`);
+    try {
+      await timeout(broker.open(), 'broker');
+      if (mine) broker.close(); else mine = { broker, slot };
+      continue;
+    } catch (err) {
       broker.close();
-      for (const link of [...links.values()]) link.close();
-    };
-    const pruning = setInterval(() => lobby.prune(), 5000);
-    // Alone under a spare id: look at the first one again, the others may be there by now.
-    const again = setInterval(() => { if (slot > 0 && lobby.members.size < 2) onClose(); }, NEARBY_AGAIN_MS);
-    seat = lobby.connect({ send: onMessage, close: () => { close(); onClose(); } });
-    return { send: (message) => seat.receive(message), close };
+      if (err.reason !== 'taken') { mine?.broker.close(); throw err; }
+    }
+    try {
+      const joined = await joinPeer(config, `${id}-${slot}`, { ...hooks, allow }, NEARBY_JOIN_MS);
+      mine?.broker.close();
+      return joined;
+    } catch (err) {
+      problem = err;
+    }
   }
-
-  #message(message) {
-    if (this.stopped || !message) return;
-    if (message.t === 'list' && Array.isArray(message.players)) {
-      this.events.onList(message.players.slice(0, 16).map((player) => ({ id: String(player.id), name: String(player.name).slice(0, 20),
-        game: String(player.game || '').slice(0, 40), players: Number(player.players) || 0 })), String(message.you));
-    } else if (message.t === 'ask') this.events.onAsk(String(message.from));
-    else if (message.t === 'cancel') this.events.onCancel(String(message.from));
-    else if (message.t === 'answer') this.events.onAnswer(String(message.from), message.ok === true ? String(message.code) : null);
-  }
-
-  #send(message) { if (!this.stopped) this.transport?.send(message); }
-
-  describe(card) {
-    if (JSON.stringify(card) === JSON.stringify(this.card)) return;
-    this.card = card;
-    this.#send({ t: 'me', ...card });
-  }
-
-  ask(to) { this.#send({ t: 'ask', to }); }
-  cancel(to) { this.#send({ t: 'cancel', to }); }
-  answer(to, code) { this.#send({ t: 'answer', to, ok: !!code, code: code || '' }); }
-
-  stop() {
-    this.stopped = true;
-    clearInterval(this.beat);
-    this.transport?.close();
-    this.ended?.();
-  }
+  if (!mine) throw problem;
+  const { room, seat } = hostRoom(mine.broker, config, randomCode(), { ...hooks, allow }, true);
+  // Alone under a spare id: look again now and then, the others may be under the first one by now.
+  const again = setInterval(() => { if (mine.slot > 0 && room.members.size < 2) hooks.onClose(); }, NEARBY_AGAIN_MS);
+  return { send: seat.send, close: () => { clearInterval(again); seat.close(); } };
 }
 
 // ---------------------------------------------------------------- session
@@ -440,7 +359,8 @@ export class Session {
     this.events = events;
   }
 
-  async start({ code = null, name = '', game = null }) {
+  // nearby: the room of this network. Otherwise the room with this code, or a new one.
+  async start({ code = null, nearby = false, name = '', game = null }) {
     const config = await loadConfig();
     let settle;
     const welcomed = new Promise((ok, fail) => { settle = { ok, fail }; });
@@ -449,7 +369,8 @@ export class Session {
       onFrame: (frame) => this.#frame(frame, settle),
       onClose: () => { settle.fail(new NetError('lost')); this.#end('lost'); },
     };
-    this.transport = config.mode === 'server' ? await joinServer(config, code, hooks)
+    this.transport = config.mode === 'server' ? await joinServer(config, { code, nearby }, hooks)
+      : nearby ? await nearbyPeers(config, hooks)
       : code ? await joinPeer(config, code, hooks) : await hostPeers(config, hooks);
     if (this.ended) { this.transport.close(); throw new NetError('left'); }
     this.transport.send(encode(T.HELLO, { protocol: PROTOCOL, name }));

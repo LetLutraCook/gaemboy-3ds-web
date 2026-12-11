@@ -7,7 +7,7 @@
 // member's emulator is stuck, for instance compiling shaders, the members it is playing with wait,
 // because their games would otherwise count those seconds as a lost connection.
 export const PROTOCOL = 1;
-export const T = { HELLO: 1, WIFI: 2, GAME: 3, PING: 4, WELCOME: 5, MEMBERS: 6, ERROR: 7, STALL: 8, HOLD: 9 };
+export const T = { HELLO: 1, WIFI: 2, GAME: 3, PING: 4, WELCOME: 5, MEMBERS: 6, ERROR: 7, STALL: 8, HOLD: 9, WIRELESS: 12 }; // 10 and 11: page to emulator
 export const MAX_FRAME = 8192;
 const WIFI_HEADER = 15;
 const MAX_MEMBERS = 16; // a 3DS local network has at most 16 consoles
@@ -96,7 +96,7 @@ export class Room {
     else if (type === T.STALL) this.#stall(member, frame[1] === 1);
     else if (type === T.GAME && frame.length >= 9) {
       const id = [...frame.subarray(1, 9)].reverse().map((b) => b.toString(16).padStart(2, '0')).join('');
-      member.game = /^0+$/.test(id) ? null : { id, name: cleanName(decoder.decode(frame.subarray(9, 265))) };
+      member.game = /^0+$/.test(id) ? null : { id, name: cleanName(decoder.decode(frame.subarray(9, 265)), 40) };
       this.#announce();
     }
   }
@@ -121,7 +121,7 @@ export class Room {
 
   #wifi(member, frame) {
     // Members only speak for themselves.
-    if (frame.length <= WIFI_HEADER || macKey(frame, 3) !== member.key) return;
+    if (frame.length < WIFI_HEADER || macKey(frame, 3) !== member.key) return;
     const deliver = (other) => {
       if (!other || other === member) return;
       if (frame[1] === DATA) other.heard.set(member, member.seen);
@@ -183,88 +183,6 @@ export class Room {
   close() {
     for (const member of [...this.members.values()]) member.peer.close();
     this.members.clear();
-  }
-}
-
-// The players on one network who chose "Play nearby": it lists them to each other and passes on
-// "may I join you?" and the answer, which carries the code of the room to meet in. Like Room, it
-// runs in one player's browser (GitHub Pages) or in the server. Messages are JSON objects:
-//   to it:   me {name, game, players}, ask {to}, cancel {to}, answer {to, ok, code}
-//   from it: list {you, players: [{id, name, game, players}]}, ask / cancel {from}, answer {from, ok, code}
-export const MAX_LOBBY_MESSAGE = 1024;
-const MAX_LOBBY = 16;
-const LOBBY_SILENCE_MS = 25000; // everyone says "me" every few seconds
-export class Lobby {
-  constructor({ onEmpty } = {}) {
-    this.members = new Map(); // id -> member
-    this.onEmpty = onEmpty;
-  }
-
-  // peer: { send(message), close() }. Returns { receive(message), close() }.
-  connect(peer) {
-    const member = { id: randomCode(10), peer, name: '', game: '', players: 0, listed: false,
-      asked: new Set(), seen: Date.now(), second: 0, messages: 0 };
-    if (this.members.size >= MAX_LOBBY) {
-      setTimeout(() => peer.close());
-      return { receive() {}, close() {} };
-    }
-    this.members.set(member.id, member);
-    return { receive: (message) => this.#receive(member, message), close: () => this.#remove(member) };
-  }
-
-  #receive(member, message) {
-    if (!this.members.has(member.id) || !message || typeof message !== 'object') return;
-    member.seen = Date.now();
-    const second = Math.floor(member.seen / 1000);
-    if (second !== member.second) { member.second = second; member.messages = 0; }
-    if (++member.messages > 20) { this.#remove(member); member.peer.close(); return; }
-    if (message.t === 'me') {
-      const before = JSON.stringify(this.#card(member));
-      member.name = cleanName(message.name) || 'Player';
-      member.game = cleanName(message.game, 40);
-      member.players = Math.min(MAX_MEMBERS, Math.max(0, Math.floor(Number(message.players)) || 0));
-      if (!member.listed || JSON.stringify(this.#card(member)) !== before) {
-        member.listed = true;
-        this.#announce();
-      }
-      return;
-    }
-    const other = this.members.get(message.to);
-    if (!member.listed || !other?.listed || other === member) return;
-    if (message.t === 'ask') {
-      member.asked.add(other.id);
-      other.peer.send({ t: 'ask', from: member.id });
-    } else if (message.t === 'cancel') {
-      if (member.asked.delete(other.id)) other.peer.send({ t: 'cancel', from: member.id });
-    } else if (message.t === 'answer' && other.asked.delete(member.id)) { // only to who asked
-      const code = cleanCode(message.code);
-      const ok = message.ok === true && code.length >= 4;
-      other.peer.send({ t: 'answer', from: member.id, ok, code: ok ? code : '' });
-    }
-  }
-
-  #card({ id, name, game, players }) { return { id, name, game, players }; }
-
-  #announce() {
-    const listed = [...this.members.values()].filter((member) => member.listed);
-    for (const member of listed) {
-      member.peer.send({ t: 'list', you: member.id,
-        players: listed.filter((other) => other !== member).map((other) => this.#card(other)) });
-    }
-  }
-
-  #remove(member) {
-    if (!this.members.delete(member.id)) return;
-    for (const other of this.members.values()) other.asked.delete(member.id);
-    this.#announce();
-    if (!this.members.size) this.onEmpty?.();
-  }
-
-  // Members whose connection died without saying so.
-  prune(now = Date.now()) {
-    for (const member of [...this.members.values()]) {
-      if (now - member.seen > LOBBY_SILENCE_MS) { this.#remove(member); member.peer.close(); }
-    }
   }
 }
 

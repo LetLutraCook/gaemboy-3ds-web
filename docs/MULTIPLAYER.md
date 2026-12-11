@@ -1,8 +1,10 @@
 # Multiplayer
 
-Games see ordinary 3DS **local wireless**: players join the same room from *Menu → Multiplayer*, then
-use the game's own local multiplayer mode. Everyone runs their own copy of the game. Tested with
-New Super Mario Bros. 2 co-op. StreetPass, Download Play and Nintendo's online services are not covered.
+Games see ordinary 3DS **local wireless**. Players on the same network need no setup: they choose the
+game's own local multiplayer mode and find each other, as on the console. Players elsewhere use a room
+code from *Menu → Multiplayer*. Everyone runs their own copy of the game. Tested with New Super Mario
+Bros. 2 co-op and Mario Kart 7 with three players. StreetPass, Nintendo's online services and sending a
+game to a console without it (Download Play) are not covered.
 
 Both sides emulate in real time, so the delay between the players matters. NSMB2 needs the other
 player's input for every step and freezes for about three frames when it is late. The emulator therefore
@@ -21,24 +23,28 @@ Other games that work this way need their packet layout added to that file.
 When one player's emulator gets stuck (compiling shaders, usually), the players exchanging game data
 with it pause until it recovers; otherwise the game would report a lost connection.
 
-## Play nearby
+## Automatic local play
 
-Players on the same network can skip the room code: each opens *Menu → Multiplayer → Play nearby*, one taps
-**Play** next to the other's name, and the other accepts. The room code is sent only after accepting.
+The emulator tells the page when the game switches local wireless on. The page then joins the one room of
+its network, and leaves it 15 seconds after wireless goes off. Nothing is sent before a game asks for it.
+*Menu → Multiplayer → Automatic local play* turns this off, and a room with a code takes its place while
+you are in one.
 
-It needs the internet to find the other player; the game data then normally stays on the local network.
+It needs the internet to find the other players; the game data then normally stays on the local network.
 
 - Without a server, each page asks a STUN server for its network's public address and derives a broker id
-  from a hash of it. The first page to take that id runs the lobby (the list of players) and the others
-  connect to it. When it leaves, another page takes over. Only local addresses, or the network's own
-  public one, are tried for the lobby connections.
-- With a server, `/nearby` groups players by address. Behind a reverse proxy this needs `TRUST_PROXY=1`;
-  without it the server refuses, because everybody would seem to be on one network.
+  from a hash of it. The first page to take that id runs the room and the others connect to it. It keeps
+  running the room for them when its own player stops; when the page closes, another one takes over. Only
+  local addresses, or the network's own public one, are tried for these connections.
+- With a server, players are grouped by address (`/multiplayer?nearby=1`). Behind a reverse proxy this
+  needs `TRUST_PROXY=1`; without it the server refuses, because everybody would seem to be on one network.
 
-Everyone on the network who chose *Play nearby* sees the names and games of the others, strangers on a
-shared Wi-Fi included. Whoever runs the lobby passes on the answers, so it could read a room code. Devices do
-not find each other if one is on mobile data or a VPN, if one gets only IPv6, or if the Wi-Fi separates
-its devices (guest networks).
+Everyone on the network who plays locally at that moment sees the names and games of the others, strangers
+on a shared Wi-Fi included, just as consoles in the same room would. Devices do not find each other if one
+is on mobile data or a VPN, if one gets only IPv6, or if the Wi-Fi separates its devices (guest networks).
+
+The name under *Multiplayer* becomes the console's user name when a game starts. Mario Kart 7 shows
+"Player" for everyone instead.
 
 ## Choosing how players connect
 
@@ -84,7 +90,7 @@ docker run -p 8080:8080 gaemboy3ds
 | `PORT`, `HOST` | `8080`, `127.0.0.1` | `HOST=0.0.0.0` to accept connections from other machines |
 | `ORIGINS` | same host only | Other sites allowed to use the rooms, comma-separated (`https://example.com`) |
 | `MAX_ROOMS` | `500` | |
-| `TRUST_PROXY` | off | `1` behind a reverse proxy that sets `X-Forwarded-For`: needed by *Play nearby*, and limits connections per address |
+| `TRUST_PROXY` | off | `1` behind a reverse proxy that sets `X-Forwarded-For`: needed by automatic local play, and limits connections per address |
 | `ADDRESS_HEADER` | off | With several proxies in a row: the header the first one puts the player's address in, e.g. `x-real-ip` |
 
 Browsers only run the emulator over HTTPS (or on localhost), so put a reverse proxy with a certificate
@@ -126,4 +132,7 @@ their own rooms. `GET /health` reports the number of rooms.
   packets go to the page, and received ones are read from a ring buffer in shared memory.
 - `web/gaemboy3ds-room.js` is the room itself, the same file in the hosting browser and the server.
 - `web/gaemboy3ds-net.js` has the connections, `web/gaemboy3ds-multiplayer.js` the menu.
+- Mario Kart 7 gathers its players through the Download Play service (`src/core/hle/service/dlp/`), which
+  expects a thread that waits for answers. In the browser the emulation thread delivers them itself, so the
+  search runs in steps, and frames from the service's own threads are queued for the emulation thread.
 - Tests: `node --test server/`.

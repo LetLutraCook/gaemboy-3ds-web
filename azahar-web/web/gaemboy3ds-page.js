@@ -11,9 +11,9 @@ const OFF = {
 };
 import {
   forgetRootHandle, gamesFromFileList, loadRootHandle, metadataOf, openGame, saveRootHandle, scanDirectoryHandle,
-} from './gaemboy3ds-library.js?v=35';
-import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=35';
-import { bindTouchControls } from './gaemboy3ds-touch.js?v=35';
+} from './gaemboy3ds-library.js?v=36';
+import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=36';
+import { bindTouchControls } from './gaemboy3ds-touch.js?v=36';
 
 const STATE_SIZE = 372;
 const STATUS = ['starting', 'loading…', 'running', 'error'];
@@ -125,6 +125,7 @@ if (!crossOriginIsolated) {
 const multiplayer = createMultiplayer($('multiplayer'), {
   log,
   notice,
+  onName(name) { worker?.postMessage({ type: 'console-name', name }); },
   onJoined() {
     writeI('throttle', 1);
     $('throttle').textContent = 'Speed: 60 fps';
@@ -276,7 +277,7 @@ async function ensureAudio() {
   if (audioCtx) return;
   try {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
-    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=35');
+    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=36');
     audioNode = new AudioWorkletNode(audioCtx, 'gaemboy3ds-audio', { outputChannelCount: [2] });
     audioNode.connect(audioCtx.destination);
     audioNode.port.onmessage = ({ data }) => { if (data.type === 'stats') bench.audio = data; };
@@ -357,7 +358,7 @@ function boot(file) {
   $('rom-info').textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB · read locally, nothing uploaded`;
   log(`Starting ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
   const t0 = performance.now();
-  worker = new Worker('./gaemboy3ds-worker.js?v=35', { type: 'module' });
+  worker = new Worker('./gaemboy3ds-worker.js?v=36', { type: 'module' });
   $('selection-view').hidden = $('selection-footer').hidden = true;
   $('game-view').hidden = false;
   document.body.classList.add('playing');
@@ -460,6 +461,7 @@ function boot(file) {
   };
   // ?args=a,b passes extra argv to the frontend (e.g. --io-selftest for large-file diagnostics).
   const extraArgs = (new URLSearchParams(location.search).get('args') || '').split(',').filter(Boolean);
+  extraArgs.push(`--name=${multiplayer.name}`);
   if (useSw) extraArgs.push('--sw');
   // ?cpu=NN underclocks the emulated CPU (Citra's classic fix for CPU-bound heavy games).
   const cpuClock = parseInt(new URLSearchParams(location.search).get('cpu'), 10);
@@ -1135,7 +1137,6 @@ $('save').onclick = () => worker && worker.postMessage({ type: 'sync' });
 $('open-menu').onclick = () => {
   resetInput();
   gameMenu.showModal();
-  multiplayer.refresh();
   refreshFeatureControls();
 };
 $('close-menu').onclick = () => gameMenu.close();
@@ -1237,7 +1238,7 @@ async function startMicrophone() {
   microphoneStream = stream;
   try {
     microphoneContext = new AudioContext({ latencyHint: 'interactive' });
-    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=35');
+    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=36');
     if (!pageActive) throw new Error('Page closed.');
     microphoneBuffer = new SharedArrayBuffer(12 + 65536 * 2);
     microphoneNode = new AudioWorkletNode(microphoneContext, 'gaemboy3ds-microphone', {

@@ -29,11 +29,13 @@
 
 #include "common/file_util.h"
 #include "common/settings.h"
+#include "common/string_util.h"
 #include "core/cheats/cheats.h"
 #include "core/cheats/gateway_cheat.h"
 #include "core/core.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/cam/cam.h"
+#include "core/hle/service/cfg/cfg.h"
 #include "libretro.h"
 #include "network/network.h"
 
@@ -641,6 +643,12 @@ bool IsHex(char c) {
 
 std::string g_cheat_string;
 
+void ApplyConsoleName() {
+    auto& system = Core::System::GetInstance();
+    if (Service::CFG::g_web_username.empty() || !system.IsPoweredOn()) return;
+    if (auto cfg = Service::CFG::GetModule(system)) cfg->SetUsername(Service::CFG::g_web_username);
+}
+
 } // namespace
 
 extern "C" {
@@ -694,11 +702,19 @@ EMSCRIPTEN_KEEPALIVE int gb3ds_load_state_file(const char* path) {
         std::vector<uint8_t> data(static_cast<size_t>(size));
         file.seekg(0);
         if (!file.read(reinterpret_cast<char*>(data.data()), size)) return 0;
-        return retro_unserialize(data.data(), data.size()) ? 1 : 0;
+        if (!retro_unserialize(data.data(), data.size())) return 0;
+        ApplyConsoleName(); // the state has the name of when it was saved
+        return 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[gaemboy] error loading the save state: %s\n", e.what());
         return 0;
     }
+}
+
+// The name other players see in local multiplayer, at most 10 characters.
+EMSCRIPTEN_KEEPALIVE void gb3ds_set_console_name(const char* name) {
+    Service::CFG::g_web_username = Common::UTF8ToUTF16(name ? name : "").substr(0, 10);
+    ApplyConsoleName();
 }
 
 EMSCRIPTEN_KEEPALIVE int gb3ds_cheat_count() {
@@ -812,6 +828,7 @@ int main(int argc, char** argv) {
     bool io_selftest = false;
     for (int i = 2; i < argc; i++) {
         if (std::strcmp(argv[i], "--sw") == 0) use_sw = true;
+        if (std::strncmp(argv[i], "--name=", 7) == 0) Service::CFG::g_web_username = Common::UTF8ToUTF16(argv[i] + 7).substr(0, 10);
         if (std::strcmp(argv[i], "--io-selftest") == 0) io_selftest = true;
         if (std::strcmp(argv[i], "--stream=ring") == 0) {
             OpenGL::g_web_stream_mode = 0;
@@ -876,6 +893,9 @@ int main(int argc, char** argv) {
     retro_game_info info{};
     info.path = rom;
     const auto load_start = std::chrono::steady_clock::now();
+    // The game is the card in the slot: hosting Mario Kart 7 and other games with download play
+    // reads the part for the other consoles from there. Files that are not cards are ignored.
+    Core::System::GetInstance().InsertCartridge(rom);
     if (!retro_load_game(&info)) {
         char reason[sizeof(g_state.message)];
         std::snprintf(reason, sizeof(reason), "Loading failed: %s",

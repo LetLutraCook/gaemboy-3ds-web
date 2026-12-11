@@ -1,9 +1,9 @@
 // The Multiplayer section of the menu, and the link between a room (gaemboy3ds-net.js) and the
 // emulator: frames from the game come from the worker, frames for it go into a ring buffer in the
 // shared memory (layout: WebRing in src/network/room_member_web.cpp).
-import { Nearby, Session, loadConfig } from './gaemboy3ds-net.js?v=35';
-import { lockstep } from './gaemboy3ds-lockstep.js?v=35';
-import { T, cleanCode } from './gaemboy3ds-room.js?v=35';
+import { Session, loadConfig } from './gaemboy3ds-net.js?v=36';
+import { lockstep } from './gaemboy3ds-lockstep.js?v=36';
+import { T, cleanCode } from './gaemboy3ds-room.js?v=36';
 
 const JOINED = 10;
 const LEFT = 11;
@@ -25,21 +25,22 @@ const REASONS = {
   config: 'Multiplayer is not set up on this site.',
 };
 const NEARBY_REASONS = {
-  network: 'This browser does not say which network it is on. Use a room code instead.',
-  blocked: 'The other devices here cannot be reached. Use a room code instead.',
-  'not-found': 'The other devices here cannot be reached. Use a room code instead.',
-  server: 'Nearby players are not available right now. Use a room code instead.',
+  network: 'this browser does not say which network it is on',
+  blocked: 'the other devices on this Wi-Fi cannot be reached',
+  'not-found': 'the other devices on this Wi-Fi cannot be reached',
+  nearby: 'the server does not see which network you are on',
 };
-// Shown to nearby players who were not given a name.
+// The console's name if the player gives none.
 function deviceName() {
   const ua = navigator.userAgent;
   if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
   const known = [[/iPhone/, 'iPhone'], [/Android/, 'Android'], [/Windows/, 'Windows PC'], [/Macintosh/, 'Mac']];
   return known.find(([pattern]) => pattern.test(ua))?.[1] || 'Player';
 }
-const ASK_MS = 60000; // an unanswered "may I join you?" ends
+const NAME_LENGTH = 10; // of a console's name
+const WIRELESS_OFF_MS = 15000; // games switch wireless off and on between their menus
 
-// hooks: onJoined(), onLeft(), notice(text, kind), log(line)
+// hooks: onJoined(), onLeft(), onName(name), notice(text, kind), log(line)
 export function createMultiplayer(root, hooks) {
   const el = (id) => root.querySelector(`#${id}`);
   let ring = null; // { memory, address }
@@ -56,14 +57,44 @@ export function createMultiplayer(root, hooks) {
   let stepAt = 0;
   const stats = { in: 0, out: 0, dropped: 0, holds: 0, ping: null };
 
-  const help = 'Works like local play between consoles: find each other here, then use the game\'s own local multiplayer ' +
-    'mode. Everyone uses their own copy of the game.';
+  const help = 'Works like on the console: choose local multiplayer in the game, and it finds players on the same ' +
+    'Wi-Fi by itself. Everyone uses their own copy of the game.';
   el('mp-help').textContent = help;
   loadConfig().then((config) => {
     if (config.mode !== 'p2p') return;
     el('mp-help').textContent = `${help} Players connect directly to each other, so they can see each other's IP address.`;
   }).catch(() => {});
-  try { el('mp-name').value = localStorage.getItem('gb3ds-name') || ''; } catch { /* storage blocked */ }
+  try { el('mp-name').value = (localStorage.getItem('gb3ds-name') || '').slice(0, NAME_LENGTH); } catch { /* storage blocked */ }
+
+  // Local play by itself: while the game uses wireless, this page is in the room of its network.
+  let automatic = true;
+  try { automatic = localStorage.getItem('gb3ds-local') !== 'off'; } catch { /* storage blocked */ }
+  let wireless = false;
+  let nearby = false; // the session is that room, not one with a code
+  let nearbyProblem = '';
+  let failures = 0;
+  let tuneTimer = 0;
+  const playerName = () => el('mp-name').value.trim() || deviceName();
+
+  function tune(wait = 0) {
+    clearTimeout(tuneTimer);
+    tuneTimer = setTimeout(() => {
+      if (session) {
+        if (nearby && !(wireless && automatic)) session.leave();
+      } else if (wireless && automatic && ring && !pending) enter(null, true);
+    }, wait);
+  }
+
+  function renderLocal() {
+    el('mp-auto').checked = automatic;
+    const others = nearby ? members.filter((member) => member.key !== welcome?.key).map((member) => member.name) : [];
+    el('local-status').textContent = !automatic ? 'Off: only room codes connect you.'
+      : !wireless ? 'Ready. Starts when the game uses local multiplayer.'
+        : session && !nearby ? 'You are in a room with a code.'
+          : others.length ? `Connected to ${others.join(', ')}.`
+            : welcome ? 'On. Waiting for players on this Wi-Fi.'
+              : nearbyProblem ? `Not connected: ${nearbyProblem}. Trying again; a room code may work.` : 'Connecting…';
+  }
 
   function writeRing(frame) {
     if (!ring) return false;
@@ -125,12 +156,12 @@ export function createMultiplayer(root, hooks) {
   }
 
   function render(message = '', bad = false) {
-    const inRoom = !!welcome;
-    const busy = !!session && !inRoom;
+    const inRoom = !!welcome && !nearby;
+    const busy = !!session && !welcome && !nearby;
     el('mp-out').hidden = inRoom;
     el('mp-in').hidden = !inRoom;
-    for (const id of ['mp-nearby', 'mp-create', 'mp-join', 'mp-name', 'mp-code']) el(id).disabled = !ring || busy;
-    renderNearby();
+    for (const id of ['mp-create', 'mp-join', 'mp-code']) el(id).disabled = !ring || busy;
+    renderLocal();
     el('mp-status').textContent = message;
     el('mp-status').className = bad ? 'bad' : '';
     if (!inRoom) return;
@@ -144,166 +175,17 @@ export function createMultiplayer(root, hooks) {
     }));
   }
 
-  // ---- nearby players: each is asked before anyone joins; the room code goes only to who was accepted
-  const ask = el('nearby-ask');
-  const menu = root.closest('dialog');
-  let nearby = null;
-  let nearbyState = '';
-  let neighbours = [];
-  let me = null; // own id in the lobby
-  let asking = null; // { id, name, timer }: this player asked to join
-  const askers = []; // ids waiting for this player's answer
-  const neighbour = (id) => neighbours.find((player) => player.id === id);
-  const gameName = () => (game ? new TextDecoder().decode(game.subarray(9, 265)).replace(/\0+$/, '') : '');
-
-  function describeSelf() {
-    nearby?.describe({ name: el('mp-name').value.trim() || deviceName(), game: gameName(), players: welcome ? members.length : 0 });
-  }
-
-  function renderNearby() {
-    describeSelf();
-    const on = !!nearby;
-    el('mp-nearby').textContent = on ? 'Stop looking' : 'Play nearby';
-    el('mp-nearby').classList.toggle('alt', on);
-    el('mp-nearby').setAttribute('aria-pressed', on);
-    el('nearby').hidden = !on;
-    if (on) {
-      el('nearby-status').textContent = asking ? `Waiting for ${asking.name} to accept…`
-        : nearbyState === 'searching' || !nearbyState ? 'Connecting…'
-          : nearbyState !== 'on' ? NEARBY_REASONS[nearbyState] || REASONS[nearbyState] || nearbyState
-            : neighbours.length ? 'On your network:' : 'Looking for players on your Wi-Fi. They also need to tap “Play nearby”.';
-      el('nearby-list').replaceChildren(...neighbours.map((player) => {
-        const item = document.createElement('li');
-        const text = document.createElement('span');
-        const detail = document.createElement('small');
-        detail.textContent = [player.game, player.players > 1 ? `${player.players} playing` : ''].filter(Boolean).join(' · ');
-        text.append(player.name, detail);
-        const button = document.createElement('button');
-        button.type = 'button';
-        const mine = asking?.id === player.id;
-        button.textContent = mine ? 'Cancel' : 'Play';
-        button.className = mine ? 'alt' : '';
-        button.disabled = !mine && (!!asking || !!session);
-        button.onclick = () => (mine ? stopAsking(true) : askToJoin(player));
-        item.append(text, button);
-        return item;
-      }));
-    }
-    const who = neighbour(askers[0]);
-    ask.hidden = !who;
-    if (who) {
-      el2('nearby-who').textContent = `${who.name} wants to play with you`;
-      // A modal menu blocks everything outside it.
-      const home = menu?.open ? menu : document.body;
-      if (ask.parentElement !== home) home.append(ask);
-    }
-  }
-  const el2 = (id) => ask.querySelector(`#${id}`); // the prompt may be outside the menu
-
-  function askToJoin(player) {
-    if (asking || session || !nearby) return;
-    if (askers.includes(player.id)) { reply(player.id, true); return; } // both asked
-    asking = { id: player.id, name: player.name, timer: setTimeout(() => {
-      stopAsking(true);
-      render(`${player.name} did not answer.`, true);
-    }, ASK_MS) };
-    nearby.ask(player.id);
-    render();
-  }
-
-  function stopAsking(tell) {
-    if (!asking) return;
-    clearTimeout(asking.timer);
-    if (tell) nearby?.cancel(asking.id);
-    asking = null;
-    render();
-  }
-
-  async function reply(id, yes) {
-    const at = askers.indexOf(id);
-    if (at >= 0) askers.splice(at, 1);
-    renderNearby();
-    if (!yes) { nearby?.answer(id, null); return; }
-    stopAsking(true);
-    if (!welcome) await enter(null);
-    nearby?.answer(id, welcome?.code || null);
-  }
-
-  function stopNearby() {
-    stopAsking(true);
-    for (const id of askers.splice(0)) nearby?.answer(id, null);
-    nearby?.stop();
-    nearby = null;
-    neighbours = [];
-    nearbyState = '';
-    render();
-  }
-
-  function startNearby() {
-    if (nearby || !ring) return;
-    try { localStorage.setItem('gb3ds-name', el('mp-name').value.trim()); } catch { /* storage blocked */ }
-    const current = new Nearby({
-      onState: (state) => {
-        if (nearby !== current) return;
-        if (state !== nearbyState) hooks.log(`[multiplayer] nearby: ${state}`);
-        // A failed attempt keeps its explanation while the next one runs.
-        if (state !== 'searching' || !nearbyState || nearbyState === 'on') nearbyState = state;
-        renderNearby();
-      },
-      onList: (players, you) => {
-        if (nearby !== current) return;
-        neighbours = players;
-        me = you;
-        for (let i = askers.length - 1; i >= 0; i--) if (!neighbour(askers[i])) askers.splice(i, 1);
-        if (asking && !neighbour(asking.id)) {
-          const { name } = asking;
-          stopAsking(false);
-          render(`${name} is no longer there.`, true);
-        }
-        renderNearby();
-      },
-      onAsk: (id) => {
-        if (nearby !== current || askers.includes(id)) return;
-        askers.push(id);
-        if (asking?.id === id) { // both asked at the same moment: one of them creates the room
-          if (me < id) { reply(id, true); return; }
-          askers.pop();
-        }
-        renderNearby();
-      },
-      onCancel: (id) => {
-        const at = askers.indexOf(id);
-        if (at >= 0) askers.splice(at, 1);
-        renderNearby();
-      },
-      onAnswer: (id, code) => {
-        if (asking?.id !== id) return;
-        const { name } = asking;
-        stopAsking(false);
-        if (code) enter(cleanCode(code));
-        else render(`${name} cannot play right now.`, true);
-      },
-    });
-    nearby = current;
-    describeSelf();
-    current.start();
-    render();
-  }
-  el('mp-nearby').onclick = () => (nearby ? stopNearby() : startNearby());
-  el('nearby-yes').onclick = () => reply(askers[0], true);
-  el('nearby-no').onclick = () => reply(askers[0], false);
-  menu?.addEventListener('close', renderNearby);
-  el('mp-name').addEventListener('change', describeSelf);
-
-  async function enter(code) {
+  async function enter(code, local = false) {
+    if (session && nearby && !local) session.leave(); // a room with a code goes first
     if (session || !ring) return;
-    const name = el('mp-name').value.trim();
-    try { localStorage.setItem('gb3ds-name', name); } catch { /* storage blocked */ }
+    nearby = local;
     const current = new Session({
       onWelcome: (data) => {
         welcome = { ...data, key: data.mac.map((b) => b.toString(16).padStart(2, '0')).join('') };
         writeRing(new Uint8Array([JOINED, ...data.mac]));
-        hooks.log(`[multiplayer] room ${data.code} as ${welcome.key}`);
+        hooks.log(`[multiplayer] ${local ? 'local play' : `room ${data.code}`} as ${welcome.key}`);
+        failures = 0;
+        nearbyProblem = '';
         hooks.onJoined();
         watchStalls(true);
         render();
@@ -311,7 +193,7 @@ export function createMultiplayer(root, hooks) {
       onMembers: (list) => {
         const before = members.length;
         members = list;
-        if (before && list.length !== before) {
+        if (before && list.length !== before && !local) {
           hooks.notice(list.length > before ? 'A player joined the room.'
             : 'A player left the room.');
         }
@@ -328,34 +210,57 @@ export function createMultiplayer(root, hooks) {
       onEnd: (reason) => {
         if (session !== current) return;
         const wasIn = !!welcome;
+        const alone = members.length < 2;
         watchStalls(false);
         session = null;
+        nearby = false;
         welcome = null;
         members = [];
         stats.ping = null;
         if (wasIn) {
           writeRing(new Uint8Array([LEFT]));
           hooks.onLeft();
-          if (reason !== 'left') hooks.notice(REASONS[reason] || reason, 'bad');
+          if (reason !== 'left' && !(local && alone)) hooks.notice(REASONS[reason] || reason, 'bad');
         }
         hooks.log(`[multiplayer] out of the room: ${reason}`);
-        render(reason === 'left' ? '' : REASONS[reason] || reason, reason !== 'left');
+        if (local) render(); else render(reason === 'left' ? '' : REASONS[reason] || reason, reason !== 'left');
+        tune(1000 + Math.random() * 1500); // not all at once when the one who ran the room is gone
       },
     });
     session = current;
-    render(code ? 'Connecting to the room…' : 'Creating the room…');
+    render(local ? '' : code ? 'Connecting to the room…' : 'Creating the room…');
     try {
-      await current.start({ code, name, game });
+      await current.start({ code, nearby: local, name: playerName(), game });
     } catch (err) {
-      if (session === current) session = null;
       const reason = err.reason || String(err.message || err);
       hooks.log(`[multiplayer] failed: ${reason}`);
+      if (session !== current && local) return; // left meanwhile
+      if (session === current) { session = null; nearby = false; }
+      if (local) {
+        nearbyProblem = NEARBY_REASONS[reason] || REASONS[reason]?.replace(/\.$/, '') || reason;
+        if (failures++ === 1) hooks.notice(`Local play: ${nearbyProblem}.`, 'bad');
+        render();
+        tune(Math.min(30000, 3000 * failures) + Math.random() * 2000);
+        return;
+      }
       render(REASONS[reason] || reason, true);
       if (pending) hooks.notice(REASONS[reason] || reason, 'bad');
     } finally {
-      pending = null;
+      if (!local) pending = null;
     }
+    if (!session) tune(1000);
   }
+
+  el('mp-auto').onchange = () => {
+    automatic = el('mp-auto').checked;
+    try { localStorage.setItem('gb3ds-local', automatic ? 'on' : 'off'); } catch { /* storage blocked */ }
+    render();
+    tune();
+  };
+  el('mp-name').addEventListener('change', () => {
+    try { localStorage.setItem('gb3ds-name', el('mp-name').value.trim()); } catch { /* storage blocked */ }
+    hooks.onName(playerName());
+  });
 
   el('mp-create').onclick = () => enter(null);
   const join = () => {
@@ -375,7 +280,7 @@ export function createMultiplayer(root, hooks) {
       render(link);
     }
   };
-  addEventListener('pagehide', () => { nearby?.stop(); session?.leave(); });
+  addEventListener('pagehide', () => session?.leave());
 
   const invited = cleanCode(new URLSearchParams(location.search).get('room'));
   if (invited) {
@@ -391,8 +296,8 @@ export function createMultiplayer(root, hooks) {
     get members() { return members; },
     get code() { return welcome?.code; },
     get held() { return !!heldSince; },
-    get neighbours() { return neighbours; },
-    refresh: renderNearby, // the menu opened: the prompt must be inside it
+    get local() { return { wireless, joined: nearby && !!welcome, problem: nearbyProblem }; },
+    get name() { return playerName(); },
     create: () => enter(null),
     join: enter,
     leave: () => session?.leave(),
@@ -400,12 +305,22 @@ export function createMultiplayer(root, hooks) {
     attach(memory, address, loopStats) {
       ring = { memory, address };
       loop = loopStats;
+      wireless = false; // until the game says so
       render();
       if (pending) enter(pending);
     },
     // A frame the emulated console sent.
     fromEmulator(frame) {
-      if (frame[0] === T.GAME) { game = frame; describeSelf(); }
+      if (frame[0] === T.GAME) game = frame;
+      if (frame[0] === T.WIRELESS) {
+        if (wireless === (frame[1] === 1)) return;
+        wireless = frame[1] === 1;
+        hooks.log(`[multiplayer] wireless ${wireless ? 'on' : 'off'}`);
+        failures = 0;
+        render();
+        tune(wireless ? 0 : WIRELESS_OFF_MS);
+        return;
+      }
       if (!welcome) return;
       stats.out++;
       session.send(frame);

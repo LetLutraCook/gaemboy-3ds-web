@@ -1,0 +1,1 @@
+const m=window.__gb3ds.multiplayer;return {local:m.local,members:m.members.map(x=>x.name+' '+x.game?.name),stats:m.stats,status:document.getElementById('local-status').textContent,log:window.__gb3ds.logHistory.filter(l=>/multiplayer|\[uds\]/.test(l)).slice(0,14).map(l=>l.slice(0,330))}

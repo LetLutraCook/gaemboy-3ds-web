@@ -147,3 +147,15 @@ New 3DS skin, status pill, audio on slow devices:
   (Lobby in gaemboy3ds-room.js, Nearby in gaemboy3ds-net.js, /nearby in server/server.mjs).
 - 2026-12-10 Server: server/deploy/ runs the emulator behind Anubis (Docker Compose); ADDRESS_HEADER for
   several proxies in a row. The emulator itself is unchanged (v35).
+
+Automatic local play (v36), replacing "Play nearby":
+- The emulator reports when a game switches local wireless on or off (nwm_uds.cpp, room_member_web.cpp) and the
+  page joins or leaves the room of its network by itself. A switch turns it off; rooms with a code come first.
+- The player's name is set as the console's user name before the game starts (cfg.cpp, --name).
+- Mario Kart 7 local multiplayer (3 players tested): dlp_clt_base.cpp searches for rooms in steps instead of
+  waiting on the thread that delivers the answers; room_member_web.cpp sends frames from other threads through the
+  emulation thread; the game counts as the inserted cartridge, so the host can open its download play part.
+- nwm_uds.cpp: scans report only networks of the game that asks, and a console joining at the same moment as
+  another no longer takes the other's node id.
+- Leaving a game network reached nobody: frames without data were dropped (room_member_web.cpp, gaemboy3ds-room.js).
+- frd.cpp: two calls Mario Kart 7 makes every frame no longer fill the log.

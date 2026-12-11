@@ -326,18 +326,7 @@ body.split-pad .pad-right { grid-column: 3; }
 #mp-ping { color: #9aa0a6; font-size: .85rem; }
 #mp-members { margin: 0 0 10px; padding-left: 20px; font-size: .9rem; overflow-wrap: anywhere; }
 #mp-status { font-size: .85rem; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
-#nearby-list { list-style: none; margin: 0 0 8px; padding: 0; }
-#nearby-list li { display: flex; align-items: center; gap: 10px; border-top: 1px solid #2a2f36; padding: 6px 0; }
-#nearby-list li span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: .9rem; }
-#nearby-list li small { display: block; color: #9aa0a6; }
-#nearby-list button { margin: 0; }
 .mp-or { margin-top: 10px; }
-/* moved to <body> when the menu is closed, so that it shows over the game */
-#nearby-ask {
-  position: fixed; z-index: 6; left: 50%; transform: translateX(-50%); top: max(8px, env(safe-area-inset-top));
-  display: flex; align-items: center; gap: 8px; width: max-content; max-width: min(460px, 94vw);
-  padding: 8px 8px 8px 14px; border-radius: 14px; background: #24303f; box-shadow: 0 4px 18px rgb(0 0 0 / 50%);
-  font-size: .9rem; text-align: left;
-}
-#nearby-ask span { overflow-wrap: anywhere; }
-#nearby-ask button { margin: 0; flex: none; }
+label.check { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+label.check input { width: 20px; height: 20px; margin: 0; flex: none; }
+#local-status { min-height: 1.2em; }

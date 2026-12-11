@@ -1,7 +1,7 @@
 # The emulator and its multiplayer rooms, behind Anubis (bot check). Nothing publishes ports: the server's own
 # reverse proxy (HTTPS) reaches gaemboy3ds-web:80 on the shared "edge" network. Request path:
 #   reverse proxy -> shim (gaemboy3ds-web) -> anubis -> web
-# The shim hands on the player's address as X-Real-IP, which Anubis and "Play nearby" need.
+# The shim hands on the player's address as X-Real-IP, which Anubis and automatic local play need.
 #
 # .env next to this file (mode 600):  DOMAIN=play.example.com
 #                                     ANUBIS_KEY=<openssl rand -hex 32>

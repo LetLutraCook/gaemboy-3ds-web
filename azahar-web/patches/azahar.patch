@@ -3327,11 +3327,429 @@ index f55b92a34..e5b5d0c67 100644
  
      Signal signal{Signal::None};
      u32 param{};
+diff --git a/src/core/hle/service/cfg/cfg.cpp b/src/core/hle/service/cfg/cfg.cpp
+index 354618408..7ce35cb3b 100644
+--- a/src/core/hle/service/cfg/cfg.cpp
++++ b/src/core/hle/service/cfg/cfg.cpp
+@@ -964,6 +964,10 @@ Result Module::FormatConfig() {
+     return ResultSuccess;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++std::u16string g_web_username;
++#endif
++
+ Result Module::LoadConfigNANDSaveFile() {
+     LOG_DEBUG(Service_CFG, "Loading config file from NAND");
+ 
+@@ -1060,6 +1064,11 @@ Module::Module(Core::System& system_) : system(system_) {
+         SetEULAVersion(default_version);
+         UpdateConfigNANDSavegame();
+     }
++#ifdef __EMSCRIPTEN__
++    if (!g_web_username.empty()) {
++        SetUsername(g_web_username); // before the game starts: it may read the name only once
++    }
++#endif
+ }
+ 
+ Module::~Module() = default;
+diff --git a/src/core/hle/service/cfg/cfg.h b/src/core/hle/service/cfg/cfg.h
+index 7ce1a5524..37fb08f2b 100644
+--- a/src/core/hle/service/cfg/cfg.h
++++ b/src/core/hle/service/cfg/cfg.h
+@@ -674,6 +674,11 @@ void InstallInterfaces(Core::System& system);
+ 
+ std::string GetUsername(Core::System& system);
+ 
++#ifdef __EMSCRIPTEN__
++/// The player's name from the page, if any; used instead of the one in the config savegame.
++extern std::u16string g_web_username;
++#endif
++
+ /// Convenience function for getting a SHA256 hash of the Console ID
+ std::string GetConsoleIdHash(Core::System& system);
+ 
+diff --git a/src/core/hle/service/dlp/dlp_clt_base.cpp b/src/core/hle/service/dlp/dlp_clt_base.cpp
+index 335d66d7e..5063c8af0 100644
+--- a/src/core/hle/service/dlp/dlp_clt_base.cpp
++++ b/src/core/hle/service/dlp/dlp_clt_base.cpp
+@@ -52,6 +52,15 @@ void DLP_Clt_Base::FinalizeCltBase() {
+         DisconnectFromServer();
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    {
++        std::scoped_lock lock{beacon_mutex};
++        is_scanning = false;
++        system.CoreTiming().UnscheduleEvent(beacon_scan_event, 0);
++        WebEndProbe();
++    }
++#endif
++
+     FinalizeDlpBase();
+ 
+     LOG_INFO(Service_DLP, "called");
+@@ -162,6 +171,9 @@ void DLP_Clt_Base::StopScan(Kernel::HLERequestContext& ctx) {
+         LOG_INFO(Service_DLP, "Ending scan worker");
+ 
+         system.CoreTiming().UnscheduleEvent(beacon_scan_event, 0);
++#ifdef __EMSCRIPTEN__
++        WebEndProbe();
++#endif
+     }
+ 
+     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+@@ -452,6 +464,16 @@ void DLP_Clt_Base::BeaconScanCallback(std::uintptr_t user_data, s64 cycles_late)
+         return;
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    WebScanStep();
++    constexpr int web_step_ms = 8;
++    const bool busy = web_probe || !web_beacons.empty();
++    system.CoreTiming().ScheduleEvent(
++        msToCycles(busy ? web_step_ms : beacon_scan_interval_ms) - cycles_late, beacon_scan_event,
++        0);
++    return;
++#endif
++
+     auto uds = GetUDS();
+     Common::Timer beacon_parse_timer_total;
+ 
+@@ -560,6 +582,123 @@ void DLP_Clt_Base::CacheBeaconTitleInfo(Network::WifiPacket& beacon) {
+         return;
+     }
+ 
++    AddTitleInfo(beacon, broadcast_packet_idx_buf, server_username);
++}
++
++#ifdef __EMSCRIPTEN__
++void DLP_Clt_Base::WebEndProbe() {
++    web_beacons.clear();
++    if (!web_probe) {
++        return;
++    }
++    web_probe.reset();
++    if (auto uds = GetUDS()) {
++        uds->UnbindHLE(dlp_bind_node_id);
++        uds->DisconnectNetworkHLE();
++    }
++}
++
++void DLP_Clt_Base::WebScanStep() {
++    auto uds = GetUDS();
++
++    if (!web_probe) {
++        if (web_beacons.empty()) {
++            web_beacons = uds->GetReceivedBeacons(Network::BroadcastMac);
++        }
++        while (!web_beacons.empty()) {
++            auto beacon = std::move(web_beacons.front());
++            web_beacons.pop_front();
++            if (auto idx = GetCachedTitleInfoIdx(beacon.transmitter_address); idx != -1) {
++                scanned_title_info[idx].second.clients_joined =
++                    GetDLPServerInfoFromRawBeacon(beacon).clients_joined;
++                continue;
++            }
++            if (scanned_title_info.size() >= max_title_info ||
++                ignore_servers_list[beacon.transmitter_address]) {
++                continue;
++            }
++
++            NWM::NetworkInfo net_info;
++            net_info.host_mac_address = beacon.transmitter_address;
++            net_info.channel = dlp_net_info_channel;
++            net_info.initialized = true;
++            net_info.oui_value = NWM::NintendoOUI;
++            uds->connection_event =
++                system.Kernel().CreateEvent(Kernel::ResetType::OneShot, "dlp_connect_to_beacon");
++            uds->ConnectToNetworkHLE(net_info, static_cast<u8>(NWM::ConnectionType::Spectator),
++                                     dlp_password_buf);
++            web_probe.emplace();
++            web_probe->beacon = std::move(beacon);
++            web_probe->timer.Start();
++            return;
++        }
++        return;
++    }
++
++    constexpr u32 web_probe_timeout_ms = 3000;
++    const auto mac = web_probe->beacon.transmitter_address;
++    const bool timed_out = web_probe->timer.GetTimeElapsed().count() > web_probe_timeout_ms;
++    const auto end = [&] {
++        web_probe.reset();
++        uds->UnbindHLE(dlp_bind_node_id);
++        uds->DisconnectNetworkHLE();
++    };
++
++    if (!web_probe->connected) {
++        if (uds->GetConnectionStatusHLE().status == NWM::NetworkStatus::ConnectedAsSpectator) {
++            const auto ret = uds->BindHLE(dlp_bind_node_id, dlp_recv_buffer_size,
++                                          dlp_broadcast_data_channel, dlp_host_network_node_id);
++            if (ret.first != NWM::ResultStatus::ResultSuccess) {
++                LOG_ERROR(Service_DLP, "Could not bind on node id 0x{:x}", dlp_bind_node_id);
++                end();
++                return;
++            }
++            web_probe->connected = true;
++            web_probe->timer.Start();
++        } else if (timed_out) {
++            LOG_ERROR(Service_DLP, "Timed out when trying to connect to beacon");
++            end();
++        }
++        return;
++    }
++
++    const auto aes = GenDLPChecksumKey(mac);
++    std::vector<u8> recv_buf;
++    while (int sz = RecvFrom(dlp_bind_node_id, recv_buf)) {
++        auto p_head = GetPacketHead(recv_buf);
++        if (!p_head || !ValidatePacket(aes, p_head, sz, should_verify_checksum) ||
++            p_head->packet_index >= num_broadcast_packets) {
++            ignore_servers_list[mac] = true;
++            end();
++            return;
++        }
++        web_probe->packets[p_head->packet_index] = recv_buf;
++    }
++
++    if (web_probe->packets.size() == num_broadcast_packets) {
++        constexpr u16 nwm_host_node_network_id = 0x1;
++        DLP_Username server_username{};
++        if (const auto node = uds->GetNodeInformationHLE(nwm_host_node_network_id)) {
++            server_username = node->username;
++        }
++        auto probe = std::move(*web_probe);
++        end();
++        AddTitleInfo(probe.beacon, probe.packets, server_username);
++    } else if (timed_out) {
++        LOG_ERROR(Service_DLP, "Connected to beacon, but could not receive all dlp packets");
++        if (web_probe->packets.empty()) {
++            // Not a download play server, for example another game's own network.
++            ignore_servers_list[mac] = true;
++        }
++        end();
++    }
++}
++#endif
++
++void DLP_Clt_Base::AddTitleInfo(
++    Network::WifiPacket& beacon,
++    std::unordered_map<int, std::vector<u8>>& broadcast_packet_idx_buf,
++    const DLP_Username& server_username) {
+     // parse packets into cached DLPServerInfo and DLPTitleInfo
+     auto broad_pk1 = reinterpret_cast<DLPBroadcastPacket1*>(broadcast_packet_idx_buf[0].data());
+     auto broad_pk2 = reinterpret_cast<DLPBroadcastPacket2*>(broadcast_packet_idx_buf[1].data());
+@@ -620,7 +759,7 @@ DLPServerInfo DLP_Clt_Base::GetDLPServerInfoFromRawBeacon(Network::WifiPacket& b
+     NWM::NetworkInfo net_info;
+ 
+     // find networkinfo tag
+-    for (auto place = p_beacon + sizeof(NWM::BeaconFrameHeader); place < place + beacon.data.size();
++    for (auto place = p_beacon + sizeof(NWM::BeaconFrameHeader); place < p_beacon + beacon.data.size();
+          place += reinterpret_cast<NWM::TagHeader*>(place)->length + sizeof(NWM::TagHeader)) {
+         auto th = reinterpret_cast<NWM::TagHeader*>(place);
+         if (th->tag_id == static_cast<u8>(NWM::TagId::VendorSpecific) &&
+diff --git a/src/core/hle/service/dlp/dlp_clt_base.h b/src/core/hle/service/dlp/dlp_clt_base.h
+index 3b03edfb1..e4f9ad3e4 100644
+--- a/src/core/hle/service/dlp/dlp_clt_base.h
++++ b/src/core/hle/service/dlp/dlp_clt_base.h
+@@ -4,6 +4,10 @@
+ 
+ #pragma once
+ 
++#include <list>
++#include <optional>
++#include <unordered_map>
++#include "common/timer.h"
+ #include "core/hle/kernel/event.h"
+ #include "core/hle/kernel/shared_memory.h"
+ #include "dlp_base.h"
+@@ -69,7 +73,11 @@ protected:
+                             ///< beacons until at least one tinfo buf element is cleared
+     bool is_scanning = false;
+     constexpr static inline int beacon_scan_interval_ms = 1000;
++#ifdef __EMSCRIPTEN__
++    constexpr static inline u32 dlp_poll_rate_distribute = 1; // 0 would keep a core busy
++#else
+     constexpr static inline u32 dlp_poll_rate_distribute = 0;
++#endif
+     std::vector<std::pair<DLPTitleInfo, DLPServerInfo>> scanned_title_info;
+     std::map<Network::MacAddress, bool>
+         ignore_servers_list; // ignore servers which give us bad broadcast data
+@@ -103,6 +111,23 @@ protected:
+     u32 GetCltState();
+     void BeaconScanCallback(std::uintptr_t user_data, s64 cycles_late);
+     void CacheBeaconTitleInfo(Network::WifiPacket& beacon);
++    void AddTitleInfo(Network::WifiPacket& beacon,
++                      std::unordered_map<int, std::vector<u8>>& broadcast_packet_idx_buf,
++                      const DLP_Username& server_username);
++#ifdef __EMSCRIPTEN__
++    // The emulation thread itself delivers the packets in the browser, so asking a server for its
++    // title info cannot wait in a loop: it takes one step per scan event.
++    struct WebProbe {
++        Network::WifiPacket beacon;
++        bool connected = false;
++        Common::Timer timer;
++        std::unordered_map<int, std::vector<u8>> packets;
++    };
++    std::optional<WebProbe> web_probe;
++    std::list<Network::WifiPacket> web_beacons;
++    void WebScanStep();
++    void WebEndProbe();
++#endif
+     int GetCachedTitleInfoIdx(Network::MacAddress mac_addr);
+     bool TitleInfoIsCached(Network::MacAddress mac_addr);
+     DLPServerInfo GetDLPServerInfoFromRawBeacon(Network::WifiPacket& beacon);
+diff --git a/src/core/hle/service/dlp/dlp_srvr.cpp b/src/core/hle/service/dlp/dlp_srvr.cpp
+index c7b23c394..d5b5847f0 100644
+--- a/src/core/hle/service/dlp/dlp_srvr.cpp
++++ b/src/core/hle/service/dlp/dlp_srvr.cpp
+@@ -161,6 +161,13 @@ bool DLP_SRVR::CacheContentFileInMemory(u32 process_id) {
+     memcpy(title_broadcast_info.title_short.data(), t_short.data(), t_short.size());
+     memcpy(title_broadcast_info.title_long.data(), t_long.data(), t_long.size());
+ 
++#ifdef __EMSCRIPTEN__
++    // Only a console without the game downloads this, which the browser version has no menu for.
++    // Tens of megabytes matter on a phone or tablet.
++    distribution_content.clear();
++    distribution_content.shrink_to_fit();
++#endif
++
+     LOG_INFO(Service_DLP, "Successfully cached DLP child content");
+ 
+     return true;
+diff --git a/src/core/hle/service/frd/frd.cpp b/src/core/hle/service/frd/frd.cpp
+index debd6ccbb..fd80078bc 100644
+--- a/src/core/hle/service/frd/frd.cpp
++++ b/src/core/hle/service/frd/frd.cpp
+@@ -53,7 +53,7 @@ void Module::Interface::GetFriendKeyList(Kernel::HLERequestContext& ctx) {
+     rb.Push<u32>(0); // 0 friends
+     rb.PushStaticBuffer(std::move(buffer), 0);
+ 
+-    LOG_WARNING(Service_FRD, "(STUBBED) called, unknown={}, frd_count={}", unknown, frd_count);
++    LOG_DEBUG(Service_FRD, "(STUBBED) called, unknown={}, frd_count={}", unknown, frd_count);
+ }
+ 
+ void Module::Interface::GetFriendProfile(Kernel::HLERequestContext& ctx) {
+@@ -92,7 +92,7 @@ void Module::Interface::GetMyFriendKey(Kernel::HLERequestContext& ctx) {
+     rb.Push(ResultSuccess);
+     rb.PushRaw(frd->my_friend_key);
+ 
+-    LOG_WARNING(Service_FRD, "(STUBBED) called");
++    LOG_DEBUG(Service_FRD, "(STUBBED) called");
+ }
+ 
+ void Module::Interface::GetMyScreenName(Kernel::HLERequestContext& ctx) {
 diff --git a/src/core/hle/service/nwm/nwm_uds.cpp b/src/core/hle/service/nwm/nwm_uds.cpp
-index 8285ef4c0..b004ea7c5 100644
+index 8285ef4c0..450e63e02 100644
 --- a/src/core/hle/service/nwm/nwm_uds.cpp
 +++ b/src/core/hle/service/nwm/nwm_uds.cpp
-@@ -1736,14 +1736,24 @@ NWM_UDS::NWM_UDS(Core::System& system) : ServiceFramework("nwm::UDS"), system(sy
+@@ -59,6 +59,28 @@ constexpr u16 BroadcastNetworkNodeId = 0xFFFF;
+ // The Host has always dest_node_id 1
+ constexpr u16 HostDestNodeId = 1;
+ 
++// The wlan_comm_id a beacon announces (which game its network belongs to), 0 if it has none.
++static u32 GetBeaconCommId(const Network::WifiPacket& beacon) {
++    const auto& data = beacon.data;
++    std::size_t pos = sizeof(BeaconFrameHeader);
++    while (pos + sizeof(TagHeader) <= data.size()) {
++        TagHeader tag;
++        std::memcpy(&tag, data.data() + pos, sizeof(tag));
++        // The network info tag holds NetworkInfo from oui_value on: 3 bytes OUI, its type, the id.
++        const std::size_t body = pos + sizeof(tag);
++        if (tag.tag_id == static_cast<u8>(TagId::VendorSpecific) && tag.length >= 8 &&
++            body + tag.length <= data.size() &&
++            std::memcmp(data.data() + body, NintendoOUI.data(), NintendoOUI.size()) == 0 &&
++            data[body + 3] == static_cast<u8>(NintendoTagId::NetworkInfo)) {
++            u32_be comm_id;
++            std::memcpy(&comm_id, data.data() + body + 4, sizeof(comm_id));
++            return comm_id;
++        }
++        pos = body + tag.length;
++    }
++    return 0;
++}
++
+ std::list<Network::WifiPacket> NWM_UDS::GetReceivedBeacons(const MacAddress& sender) {
+     std::scoped_lock lock(beacon_mutex);
+     if (sender != Network::BroadcastMac) {
+@@ -77,6 +99,15 @@ std::list<Network::WifiPacket> NWM_UDS::GetReceivedBeacons(const MacAddress& sen
+     return std::move(received_beacons);
+ }
+ 
++static void ReportWireless([[maybe_unused]] bool on) {
++#ifdef __EMSCRIPTEN__
++    // The page connects players by itself while the game uses local wireless.
++    if (auto room_member = Network::GetRoomMember().lock()) {
++        room_member->WebWireless(on);
++    }
++#endif
++}
++
+ /// Sends a WifiPacket to the room we're currently connected to.
+ void SendPacket(Network::WifiPacket& packet) {
+     if (auto room_member = Network::GetRoomMember().lock()) {
+@@ -277,6 +308,17 @@ void NWM_UDS::HandleEAPoLPacket(const Network::WifiPacket& packet) {
+     } else if (connection_status.status == NetworkStatus::Connecting) {
+         auto logoff = ParseEAPoLLogoffFrame(packet.data);
+ 
++        // The host broadcasts this, so it may be the answer to another console that is joining at
++        // the same moment. Taking it would give both the same node id. The node map the host sends
++        // right before says who the id belongs to.
++        if (conn_type == ConnectionType::Client) {
++            const auto own = node_map.find(GetMacAddress());
++            if (own == node_map.end() || own->second.node_id != logoff.assigned_node_id) {
++                LOG_DEBUG(Service_NWM, "Ignored the connection of another console");
++                return;
++            }
++        }
++
+         network_info.host_mac_address = packet.transmitter_address;
+         network_info.total_nodes = logoff.connected_nodes;
+         network_info.max_nodes = logoff.max_nodes;
+@@ -598,6 +640,7 @@ boost::optional<Network::MacAddress> NWM_UDS::GetNodeMacAddress(u16 dest_node_id
+ 
+ void NWM_UDS::ShutdownHLE() {
+     initialized = false;
++    ReportWireless(false);
+ 
+     for (auto& bind_node : channel_data) {
+         SignalEventAsync(bind_node.second.event);
+@@ -648,7 +691,16 @@ void NWM_UDS::RecvBeaconBroadcastData(Kernel::HLERequestContext& ctx) {
+ 
+     std::size_t cur_buffer_size = sizeof(BeaconDataReplyHeader);
+ 
++    ReportWireless(true); // also after loading a save state
+     auto beacons = GetReceivedBeacons(mac_address);
++    // The console only reports networks of the game that asks. Mario Kart 7 relies on it: its
++    // download play lobby and its race follow each other on the same host.
++    if (wlan_comm_id != 0) {
++        beacons.remove_if([wlan_comm_id](const Network::WifiPacket& beacon) {
++            const u32 comm_id = GetBeaconCommId(beacon);
++            return comm_id != 0 && comm_id != wlan_comm_id;
++        });
++    }
+ 
+     BeaconDataReplyHeader data_reply_header{};
+     data_reply_header.total_entries = static_cast<u32>(beacons.size());
+@@ -698,6 +750,7 @@ ResultVal<std::shared_ptr<Kernel::Event>> NWM_UDS::Initialize(
+ 
+     current_node = node;
+     initialized = true;
++    ReportWireless(true);
+ 
+     recv_buffer_memory = std::move(sharedmem);
+     ASSERT_MSG(recv_buffer_memory->GetSize() == sharedmem_size, "Invalid shared memory size.");
+@@ -989,6 +1042,7 @@ Result NWM_UDS::BeginHostingNetwork(std::span<const u8> network_info_buffer,
+             network_info.channel = DefaultNetworkChannel;
+     }
+ 
++    ReportWireless(true);
+     SignalEventAsync(connection_status_event);
+ 
+     // Start broadcasting the network, send a beacon frame every 102.4ms.
+@@ -1736,14 +1790,29 @@ NWM_UDS::NWM_UDS(Core::System& system) : ServiceFramework("nwm::UDS"), system(sy
      if (auto room_member = Network::GetRoomMember().lock()) {
          wifi_packet_received = room_member->BindOnWifiPacketReceived(
              [this](const Network::WifiPacket& packet) { OnWifiPacketReceived(packet); });
@@ -3339,6 +3757,11 @@ index 8285ef4c0..b004ea7c5 100644
 +        // The page can join a room while the game is running, which assigns a new MAC address.
 +        room_state_changed = room_member->BindOnStateChanged([this](const auto&) {
 +            this->system.Kernel().GetSharedPageHandler().SetMacAddress(GetMacAddress());
++            // The game may be hosting already, announcing the address from before.
++            std::scoped_lock lock(connection_status_mutex);
++            if (connection_status.status == NetworkStatus::ConnectedAsHost) {
++                network_info.host_mac_address = GetMacAddress();
++            }
 +        });
 +#endif
      } else {
@@ -3432,16 +3855,19 @@ index fea1f5a20..178af9118 100644
 +
  } // namespace Network
 diff --git a/src/network/room_member.h b/src/network/room_member.h
-index 4e9108757..81b158bb7 100644
+index 4e9108757..11f0e90b0 100644
 --- a/src/network/room_member.h
 +++ b/src/network/room_member.h
-@@ -270,6 +270,11 @@ public:
+@@ -270,6 +270,14 @@ public:
       */
      void Leave();
  
 +#ifdef __EMSCRIPTEN__
 +    /// Handles one frame from the page (room_member_web.cpp).
 +    void WebReceive(const u8* data, std::size_t size);
++
++    /// Tells the page that the game switched local wireless on (or is using it), or off.
++    void WebWireless(bool on);
 +#endif
 +
  private:
@@ -3449,10 +3875,10 @@ index 4e9108757..81b158bb7 100644
      std::unique_ptr<RoomMemberImpl> room_member_impl;
 diff --git a/src/network/room_member_web.cpp b/src/network/room_member_web.cpp
 new file mode 100644
-index 000000000..b148b9195
+index 000000000..e5f9971fa
 --- /dev/null
 +++ b/src/network/room_member_web.cpp
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,290 @@
 +// Copyright Citra Emulator Project / Azahar Emulator Project
 +// Licensed under GPLv2 or any later version
 +// Refer to the license.txt file included.
@@ -3465,6 +3891,7 @@ index 000000000..b148b9195
 +// Frames start with their type:
 +//   2 wifi: u8 packet type, u8 channel, 6 bytes transmitter, 6 bytes destination, data
 +//   3 game (to the page): u64 title id (little endian), title in UTF-8
++//   12 wireless (to the page): u8, 1 while the game uses local wireless
 +//   10 joined (from the page): 6 bytes MAC address      11 left (from the page)
 +
 +#include <algorithm>
@@ -3473,6 +3900,7 @@ index 000000000..b148b9195
 +#include <cstring>
 +#include <mutex>
 +#include <set>
++#include <vector>
 +#include <emscripten/em_js.h>
 +#include "common/logging/log.h"
 +#include "network/network.h"
@@ -3488,7 +3916,40 @@ index 000000000..b148b9195
 +namespace Network {
 +
 +namespace {
-+enum Frame : u8 { FrameWifi = 2, FrameGame = 3, FrameJoined = 10, FrameLeft = 11 };
++// Only the emulation thread can reach the page. Frames from other threads (download play runs its
++// connections on their own) wait here until WebPoll() sends them.
++thread_local bool is_emulation_thread = false;
++std::mutex pending_mutex;
++std::vector<std::vector<u8>> pending_frames;
++std::atomic<bool> has_pending{false};
++
++void FlushPending() {
++    if (!has_pending.load(std::memory_order_acquire)) [[likely]] {
++        return;
++    }
++    std::vector<std::vector<u8>> frames;
++    {
++        std::lock_guard lock(pending_mutex);
++        frames.swap(pending_frames);
++        has_pending = false;
++    }
++    for (const auto& frame : frames) {
++        gb3ds_net_send(frame.data(), static_cast<int>(frame.size()));
++    }
++}
++
++void SendFrame(const u8* data, std::size_t size) {
++    if (is_emulation_thread) {
++        FlushPending();
++        gb3ds_net_send(data, static_cast<int>(size));
++        return;
++    }
++    std::lock_guard lock(pending_mutex);
++    pending_frames.emplace_back(data, data + size);
++    has_pending.store(true, std::memory_order_release);
++}
++
++enum Frame : u8 { FrameWifi = 2, FrameGame = 3, FrameJoined = 10, FrameLeft = 11, FrameWireless = 12 };
 +constexpr std::size_t WifiHeaderSize = 1 + 1 + 1 + 6 + 6;
 +
 +// Written by the page: u32 size, then the frame, padded to 4 bytes. Positions count bytes and wrap.
@@ -3540,7 +4001,8 @@ index 000000000..b148b9195
 +            SetState(State::Idle);
 +            break;
 +        case FrameWifi: {
-+            if (size <= WifiHeaderSize || state != State::Joined ||
++            // A deauthentication (leaving the host's network) has no data after the header.
++            if (size < WifiHeaderSize || state != State::Joined ||
 +                data[1] > static_cast<u8>(WifiPacket::PacketType::NodeMap)) {
 +                break;
 +            }
@@ -3578,6 +4040,8 @@ index 000000000..b148b9195
 +}
 +
 +void WebPoll() {
++    is_emulation_thread = true;
++    FlushPending();
 +    u32 read = web_ring.read.load(std::memory_order_relaxed);
 +    if (read == web_ring.write.load(std::memory_order_acquire)) [[likely]] {
 +        return;
@@ -3616,6 +4080,11 @@ index 000000000..b148b9195
 +    room_member_impl->Receive(data, size);
 +}
 +
++void RoomMember::WebWireless(bool on) {
++    const std::array<u8, 2> frame{FrameWireless, static_cast<u8>(on)};
++    SendFrame(frame.data(), frame.size());
++}
++
 +RoomMember::State RoomMember::GetState() const {
 +    return room_member_impl->state;
 +}
@@ -3652,7 +4121,7 @@ index 000000000..b148b9195
 +    std::memcpy(frame.data() + 3, packet.transmitter_address.data(), 6);
 +    std::memcpy(frame.data() + 9, packet.destination_address.data(), 6);
 +    std::memcpy(frame.data() + WifiHeaderSize, packet.data.data(), packet.data.size());
-+    gb3ds_net_send(frame.data(), static_cast<int>(frame.size()));
++    SendFrame(frame.data(), frame.size());
 +}
 +
 +void RoomMember::SendGameInfo(const GameInfo& game_info) {
@@ -3660,7 +4129,7 @@ index 000000000..b148b9195
 +    frame[0] = FrameGame;
 +    std::memcpy(frame.data() + 1, &game_info.id, sizeof(u64));
 +    std::memcpy(frame.data() + 1 + sizeof(u64), game_info.name.data(), game_info.name.size());
-+    gb3ds_net_send(frame.data(), static_cast<int>(frame.size()));
++    SendFrame(frame.data(), frame.size());
 +}
 +
 +// Joining, leaving, chat and moderation belong to the page.

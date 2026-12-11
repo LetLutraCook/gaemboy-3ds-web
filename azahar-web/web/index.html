@@ -9,7 +9,7 @@
 <meta name="theme-color" content="#111418">
 <meta name="format-detection" content="telephone=no">
 <title>GAEMBOY 3DS</title>
-<link rel="stylesheet" href="./gaemboy3ds-ui.css?v=35">
+<link rel="stylesheet" href="./gaemboy3ds-ui.css?v=36">
 </head>
 <body>
 <main>
@@ -102,14 +102,11 @@
     <summary id="mp-title">Multiplayer</summary>
     <p id="mp-help" class="sub"></p>
     <div id="mp-out">
-      <label id="mp-name-label" for="mp-name">Your name</label>
-      <input id="mp-name" maxlength="20" autocomplete="off" disabled>
-      <button id="mp-nearby" type="button" aria-pressed="false" disabled>Play nearby</button>
-      <div id="nearby" hidden>
-        <p id="nearby-status" class="sub" role="status" aria-live="polite"></p>
-        <ul id="nearby-list"></ul>
-      </div>
-      <p class="sub mp-or">Or play with someone elsewhere, using a room code:</p>
+      <label id="mp-name-label" for="mp-name">Your name (from the next game start)</label>
+      <input id="mp-name" maxlength="10" autocomplete="off">
+      <label class="check"><input id="mp-auto" type="checkbox"> Automatic local play</label>
+      <p id="local-status" class="sub" role="status" aria-live="polite"></p>
+      <p class="sub mp-or">To play with someone elsewhere, use a room code:</p>
       <button id="mp-create" type="button" class="alt" disabled>Create room</button>
       <label id="mp-code-label" for="mp-code">Room code</label>
       <div class="mp-row">
@@ -126,11 +123,6 @@
       </div>
     </div>
     <div id="mp-status" role="status" aria-live="polite"></div>
-    <div id="nearby-ask" role="alertdialog" aria-labelledby="nearby-who" hidden>
-      <span id="nearby-who"></span>
-      <button id="nearby-yes" type="button">Accept</button>
-      <button id="nearby-no" type="button" class="alt">No</button>
-    </div>
   </details>
   <details>
     <summary>Save states and backup</summary>
@@ -222,6 +214,6 @@
     sessionStorage.removeItem('coi-reload');
   }
 </script>
-<script type="module" src="./gaemboy3ds-page.js?v=35"></script>
+<script type="module" src="./gaemboy3ds-page.js?v=36"></script>
 </body>
 </html>

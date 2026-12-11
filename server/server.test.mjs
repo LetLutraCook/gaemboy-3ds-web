@@ -22,8 +22,8 @@ before(async () => {
 });
 after(() => child.kill());
 
-async function player({ room = '', origin = base, protocol = PROTOCOL, name = 'P' } = {}) {
-  const ws = new WebSocket(`${base.replace('http', 'ws')}/multiplayer?room=${room}`, { origin });
+async function player({ room = '', origin = base, protocol = PROTOCOL, name = 'P', headers = {} } = {}) {
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/multiplayer?room=${room}`, { origin, headers });
   const queue = [];
   const waiting = [];
   ws.on('message', (data) => {
@@ -126,47 +126,21 @@ test('players wait for one whose emulator is stuck, but only those playing with 
   a.ws.close(); c.ws.close();
 });
 
-async function neighbour(name, headers = {}) {
-  const ws = new WebSocket(`${base.replace('http', 'ws')}/nearby`, { origin: base, headers });
-  const got = [];
-  ws.on('message', (data) => got.push(JSON.parse(data)));
-  await new Promise((ok, fail) => { ws.on('open', ok); ws.on('error', fail); });
-  const say = (message) => ws.send(JSON.stringify(message));
-  say({ t: 'me', name, game: 'Game', players: 0 });
-  const until = async (test) => {
-    for (let i = 0; i < 100; i++) {
-      const found = got.findLast(test);
-      if (found) return found;
-      await new Promise((ok) => setTimeout(ok, 20));
-    }
-    throw new Error(`${name}: not received, got ${JSON.stringify(got)}`);
-  };
-  return { ws, got, say, until };
-}
-
-test('nearby: players see each other; only who asked gets the code', async () => {
-  const a = await neighbour('Ann');
-  const b = await neighbour('Bob');
-  const c = await neighbour('Cid');
-  const list = await a.until((m) => m.t === 'list' && m.players.length === 2);
-  const bob = list.players.find((p) => p.name === 'Bob').id;
-  assert.equal(list.players.find((p) => p.name === 'Bob').game, 'Game');
-  b.say({ t: 'answer', to: list.you, ok: true, code: 'EARLY2' }); // nobody asked
-  a.say({ t: 'ask', to: bob });
-  assert.equal((await b.until((m) => m.t === 'ask')).from, list.you);
-  c.say({ t: 'answer', to: list.you, ok: true, code: 'WRONG2' }); // not the one who was asked
-  b.say({ t: 'answer', to: list.you, ok: true, code: 'ABC234' });
-  assert.deepEqual(await a.until((m) => m.t === 'answer'), { t: 'answer', from: bob, ok: true, code: 'ABC234' });
-  assert.equal(a.got.filter((m) => m.t === 'answer').length, 1);
-  assert.equal(c.got.filter((m) => m.t !== 'list').length, 0);
-  b.ws.close();
-  await a.until((m) => m.t === 'list' && m.players.length === 1 && m.players[0].name === 'Cid');
-  a.ws.close(); c.ws.close();
+test('local play: one network, one room, without a code', async () => {
+  const a = await player({ room: '&nearby=1', name: 'Ann' });
+  const { code, mac } = decode(await a.next(T.WELCOME));
+  const b = await player({ room: '&nearby=1', name: 'Bob' });
+  assert.equal(decode(await b.next(T.WELCOME)).code, code);
+  a.ws.send(wifi(mac, ALL, 7));
+  assert.equal((await b.next(T.WIFI)).at(-1), 7);
+  const own = await player(); // a room with a code is another one
+  assert.notEqual(decode(await own.next(T.WELCOME)).code, code);
+  a.ws.close(); b.ws.close(); own.ws.close();
 });
 
-test('nearby: refused behind a proxy whose addresses are not trusted', async () => {
-  const ws = new WebSocket(`${base.replace('http', 'ws')}/nearby`, { origin: base, headers: { 'X-Forwarded-For': '203.0.113.5' } });
-  await new Promise((ok) => ws.on('close', ok));
+test('local play: refused behind a proxy whose addresses are not trusted', async () => {
+  const c = await player({ room: '&nearby=1', headers: { 'X-Forwarded-For': '203.0.113.5' } });
+  assert.equal(decode(await c.next(T.ERROR)).reason, 'nearby');
 });
 
 test('networks: same router, same network', () => {
