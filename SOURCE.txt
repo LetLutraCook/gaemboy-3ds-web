@@ -1,0 +1,2 @@
+Built from https://github.com/LetLutraCook/gaemboy-3ds-web/tree/202289810a1e9238e114bad49e008664d2030f12
+Emulator core: Azahar (GPLv3+), pinned commit and patches listed in that tree.
