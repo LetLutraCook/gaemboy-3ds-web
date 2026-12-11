@@ -1,10 +1,10 @@
 // Hosts the Emscripten module in a dedicated worker so the user's game file can be mounted with
 // WORKERFS: the core reads it lazily (FileReaderSync on slices), nothing is copied into memory or
 // uploaded anywhere. Saves live in IDBFS (IndexedDB) and are flushed periodically.
-import createGaemboy3DS from './gaemboy3ds.js?v=36';
-import { createSaveArchive } from './gaemboy3ds-archive.js?v=36';
-import { stepNeeded } from './gaemboy3ds-lockstep.js?v=36';
-const ASSET_VERSION = '36';
+import createGaemboy3DS from './gaemboy3ds.js?v=37';
+import { createSaveArchive } from './gaemboy3ds-archive.js?v=37';
+import { stepNeeded } from './gaemboy3ds-lockstep.js?v=37';
+const ASSET_VERSION = '37';
 
 const SAVES = '/gaemboy/3ds/saves';
 // libctru homebrew only start NDSP if sdmc:/3ds/dspfirm.cdc exists; Azahar's HLE DSP ignores

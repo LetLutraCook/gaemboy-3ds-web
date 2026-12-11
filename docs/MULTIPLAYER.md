@@ -20,6 +20,23 @@ per second with simulated one-way delays, before and after:
 
 Other games that work this way need their packet layout added to that file.
 
+Between browsers (WebRTC), lost packets mattered more than the delay: WebRTC resends one only after 100 to
+400 ms and holds back everything behind it. The game's packets now use a second channel
+(`web/gaemboy3ds-repeat.js`) where each message repeats the latest ones that are not confirmed yet, stored
+as differences, so the next message makes up for a lost one. NSMB2 co-op through a simulated network, worse
+of the two players, 10 s each:
+
+| One-way delay, packets lost | Before: steps/s, longest pause | After |
+|---|---|---|
+| 20-30 ms, 1 % | 57.0, 303 ms | 59.7, 20 ms |
+| 10-20 ms, 5 % in bursts of 4 | 12.5, 744 ms, then disconnected | 59.7, 19 ms |
+| 20-50 ms, 3 % in pairs | not measured (disconnected) | 59.7, 45 ms |
+| 40-45 ms, 2 % | not measured | 59.7, 36 ms |
+| 50-55 ms, 2 % | not measured | 52.0, 54 ms |
+
+Both players need this version; with an older page the connection works as before. Server mode (WebSocket)
+does not have this. Above roughly 45 ms one way, the game itself has to wait.
+
 When one player's emulator gets stuck (compiling shaders, usually), the players exchanging game data
 with it pause until it recovers; otherwise the game would report a lost connection.
 

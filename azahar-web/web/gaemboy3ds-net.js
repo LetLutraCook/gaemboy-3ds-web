@@ -4,10 +4,17 @@
 //       with WebRTC. A PeerJS-compatible broker only introduces them to each other.
 //   { "mode": "server", "url": "multiplayer" }   a WebSocket to server/server.mjs (relative to the
 //       page, or a full wss:// address), which runs the rooms and relays everything.
-import { PROTOCOL, Room, T, decode, encode, isPrivateAddress, networkOf, randomCode } from './gaemboy3ds-room.js?v=36';
+import { PROTOCOL, Room, T, decode, encode, isPrivateAddress, networkOf, randomCode } from './gaemboy3ds-room.js?v=37';
+import { RepeatLink } from './gaemboy3ds-repeat.js?v=37';
 
 const CONNECT_TIMEOUT_MS = 20000;
 const PEER_PREFIX = 'gaemboy3ds-';
+// What a running game waits for goes over a second channel that makes up for lost packets by itself
+// (gaemboy3ds-repeat.js), the rest over the reliable one. Each side uses the second one only after the
+// other has announced on the first that it has it: pages of an older version ignore the announcement.
+const QUICK = 13; // a frame between two links, next to the types of gaemboy3ds-room.js
+const QUICK_ID = 100;
+const QUICK_TYPES = new Set([T.WIFI, T.PING, T.STALL, T.HOLD]);
 
 export class NetError extends Error {
   constructor(reason) { super(reason); this.reason = reason; }
@@ -94,6 +101,11 @@ class PeerLink {
       if (['failed', 'closed'].includes(this.pc.connectionState)) this.close();
     };
     this.pc.ondatachannel = ({ channel }) => this.#use(channel);
+    const quick = this.pc.createDataChannel('quick', { negotiated: true, id: QUICK_ID, ordered: false, maxRetransmits: 0 });
+    quick.binaryType = 'arraybuffer';
+    this.quick = new RepeatLink(quick, (frame) => this.callbacks.onFrame(frame));
+    quick.onmessage = ({ data }) => { if (data instanceof ArrayBuffer && !this.closed) this.quick.receive(new Uint8Array(data)); };
+    this.quickChannel = quick;
   }
 
   // In the shape PeerJS itself uses: the public broker disconnects whoever sends anything else.
@@ -107,9 +119,14 @@ class PeerLink {
   #use(channel) {
     this.channel = channel;
     channel.binaryType = 'arraybuffer';
-    channel.onopen = () => this.callbacks.onOpen?.(this);
+    channel.onopen = () => {
+      channel.send(new Uint8Array([QUICK]));
+      this.callbacks.onOpen?.(this);
+    };
     channel.onmessage = ({ data }) => {
-      if (data instanceof ArrayBuffer) this.callbacks.onFrame(new Uint8Array(data));
+      if (!(data instanceof ArrayBuffer)) return;
+      const frame = new Uint8Array(data);
+      if (frame[0] === QUICK) this.quickReady = true; else this.callbacks.onFrame(frame);
     };
     channel.onclose = () => this.close();
   }
@@ -145,14 +162,16 @@ class PeerLink {
   }
 
   send(frame) {
-    if (this.channel?.readyState === 'open') this.channel.send(frame);
+    if (this.channel?.readyState !== 'open') return;
+    if (this.quickReady && QUICK_TYPES.has(frame[0]) && this.quickChannel.readyState === 'open') this.quick.send(frame);
+    else this.channel.send(frame);
   }
 
   close() {
     if (this.closed) return;
     this.closed = true;
     // Let what was just sent (an error, for instance) leave first.
-    setTimeout(() => this.pc.close(), 200);
+    setTimeout(() => { this.quick.close(); this.pc.close(); }, 200);
     this.callbacks.onClose?.(this);
   }
 }

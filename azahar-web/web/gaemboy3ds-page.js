@@ -11,9 +11,9 @@ const OFF = {
 };
 import {
   forgetRootHandle, gamesFromFileList, loadRootHandle, metadataOf, openGame, saveRootHandle, scanDirectoryHandle,
-} from './gaemboy3ds-library.js?v=36';
-import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=36';
-import { bindTouchControls } from './gaemboy3ds-touch.js?v=36';
+} from './gaemboy3ds-library.js?v=37';
+import { createMultiplayer } from './gaemboy3ds-multiplayer.js?v=37';
+import { bindTouchControls } from './gaemboy3ds-touch.js?v=37';
 
 const STATE_SIZE = 372;
 const STATUS = ['starting', 'loading…', 'running', 'error'];
@@ -277,7 +277,7 @@ async function ensureAudio() {
   if (audioCtx) return;
   try {
     audioCtx = new AudioContext({ latencyHint: 'interactive' });
-    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=36');
+    await audioCtx.audioWorklet.addModule('./gaemboy3ds-audio.js?v=37');
     audioNode = new AudioWorkletNode(audioCtx, 'gaemboy3ds-audio', { outputChannelCount: [2] });
     audioNode.connect(audioCtx.destination);
     audioNode.port.onmessage = ({ data }) => { if (data.type === 'stats') bench.audio = data; };
@@ -358,7 +358,7 @@ function boot(file) {
   $('rom-info').textContent = `${file.name} · ${(file.size / 1048576).toFixed(1)} MB · read locally, nothing uploaded`;
   log(`Starting ${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
   const t0 = performance.now();
-  worker = new Worker('./gaemboy3ds-worker.js?v=36', { type: 'module' });
+  worker = new Worker('./gaemboy3ds-worker.js?v=37', { type: 'module' });
   $('selection-view').hidden = $('selection-footer').hidden = true;
   $('game-view').hidden = false;
   document.body.classList.add('playing');
@@ -1238,7 +1238,7 @@ async function startMicrophone() {
   microphoneStream = stream;
   try {
     microphoneContext = new AudioContext({ latencyHint: 'interactive' });
-    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=36');
+    await microphoneContext.audioWorklet.addModule('./gaemboy3ds-microphone.js?v=37');
     if (!pageActive) throw new Error('Page closed.');
     microphoneBuffer = new SharedArrayBuffer(12 + 65536 * 2);
     microphoneNode = new AudioWorkletNode(microphoneContext, 'gaemboy3ds-microphone', {

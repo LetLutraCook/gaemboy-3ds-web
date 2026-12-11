@@ -159,3 +159,6 @@ Automatic local play (v36), replacing "Play nearby":
   another no longer takes the other's node id.
 - Leaving a game network reached nobody: frames without data were dropped (room_member_web.cpp, gaemboy3ds-room.js).
 - frd.cpp: two calls Mario Kart 7 makes every frame no longer fill the log.
+- v37: gaemboy3ds-repeat.js, gaemboy3ds-net.js: WebRTC game packets use a channel without retransmissions whose
+  messages repeat unconfirmed packets as differences. Lost packets no longer freeze the game (docs/MULTIPLAYER.md).
+  Test tools: udp-proxy.mjs (a network with delay and loss between two browsers), lossy-coop.sh, lossy.sh.
