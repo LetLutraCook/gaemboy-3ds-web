@@ -37,6 +37,30 @@ of the two players, 10 s each:
 Both players need this version; with an older page the connection works as before. Server mode (WebSocket)
 does not have this. Above roughly 45 ms one way, the game itself has to wait.
 
+### Players on a phone's hotspot
+
+Simulated, not measured on a phone: `win-scripts/hotspot.mjs` models a phone's 5 GHz hotspot, where every
+packet crosses the air twice (device, phone, device) and the phone stops forwarding now and then. "Typical"
+loses 0.2 % of packets per crossing and pauses 20-60 ms every few seconds; "busy" loses 1 % and pauses
+30-120 ms every 1.5 s. Two and three players ran in real browsers (NSMB2, Mario Kart 7); 2 to 8 players were
+replayed with Mario Kart 7 race traffic through the real room and connection code (`hotspot-replay.mjs`).
+Worst over three runs of 60 s: delay of a game packet at the 99th percentile, and the longest pause the
+network added. No packet was lost for good where the hotspot kept up.
+
+| Players | Typical: p99, longest pause | Busy: p99, longest pause |
+|---|---|---|
+| 2 | 16 ms, 58 ms | 94 ms, 151 ms |
+| 3 | 27 ms, 57 ms | 108 ms, 254 ms |
+| 4 | 28 ms, 57 ms | 131 ms, 260 ms |
+| 5 | 30 ms, 61 ms | 146 ms, 216 ms |
+| 6 | 35 ms, 60 ms | 210 ms, 240 ms |
+| 7 | 39 ms, 87 ms | too much traffic: 14 % dropped by the phone |
+| 8 | 47 ms, 70 ms | too much traffic: 21 % dropped by the phone |
+
+The player who runs the room passes on everything the others send, so traffic grows with the square of the
+players and crosses the air four times between two others. In real browsers, Mario Kart 7 with three players
+kept 59.8 fps on both profiles; NSMB2 co-op ran at full speed on both.
+
 When one player's emulator gets stuck (compiling shaders, usually), the players exchanging game data
 with it pause until it recovers; otherwise the game would report a lost connection.
 

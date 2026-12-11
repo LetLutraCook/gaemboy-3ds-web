@@ -3,7 +3,7 @@ import test from 'node:test';
 import { RepeatLink, pack, unpack } from '../web/gaemboy3ds-repeat.js';
 
 // Two links in simulated time; rng with a fixed seed.
-function network({ delay = 20, jitter = 10, loss = 0, burst = 1, cut = () => false }) {
+function network({ delay = 20, jitter = 10, loss = 0, burst = 1, cut = () => false, bytesPerMs = 0 }) {
   let time = 0;
   let seed = 7;
   const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -16,14 +16,26 @@ function network({ delay = 20, jitter = 10, loss = 0, burst = 1, cut = () => fal
   const make = (me) => {
     let dropping = 0;
     const got = [];
+    let free = 0; // a link this slow queues messages, as a browser does after losses
     const channel = { bufferedAmount: 0, send(bytes) {
       sent.bytes += bytes.length;
+      if (bytesPerMs) {
+        free = Math.max(free, time) + bytes.length / bytesPerMs;
+        channel.bufferedAmount += bytes.length;
+        const wait = free - time;
+        later(() => { channel.bufferedAmount -= bytes.length; }, wait);
+        later(() => pass(bytes), wait);
+        return;
+      }
+      pass(bytes);
+    } };
+    const pass = (bytes) => {
       assert.ok(bytes.length <= 1100 || bytes.length < 1600, 'message size');
       if (cut(time)) return;
       if (dropping > 0) { dropping--; return; }
       if (random() < loss / burst) { dropping = burst - 1; return; }
       later(() => ends[1 - me].link.receive(bytes), delay + random() * jitter);
-    } };
+    };
     return { got, link: new RepeatLink(channel, (frame) => got.push([frame, time]), { now: () => time, later, cancel }) };
   };
   ends.push(make(0), make(1));
@@ -81,6 +93,13 @@ test('frames of any size, also ones that do not compress', () => {
   let seed = 3;
   const noise = Array.from({ length: 500 }, (_, n) => Uint8Array.from({ length: 1 + (n * 37) % 1500 }, () => (seed = (seed * 48271) % 2147483647) & 255));
   play(network({ loss: 0.05 }), 500, (n) => noise[n]);
+});
+
+test('a slow, lossy connection carries many frames per message instead of falling behind', () => {
+  const net = network({ loss: 0.03, bytesPerMs: 6 }); // 6 KB/s: one message per 16.7 ms would not fit
+  // A falling-behind link would reach tens of seconds. Here a message takes 183 ms to leave, so repairing a lost one,
+  // after the confirmation came back through the same kind of queue, takes up to about a second.
+  assert.ok(play(net, 1200) < 2000);
 });
 
 test('continues after the connection was away for two seconds', () => {

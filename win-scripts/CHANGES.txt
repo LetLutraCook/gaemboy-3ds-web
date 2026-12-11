@@ -162,3 +162,8 @@ Automatic local play (v36), replacing "Play nearby":
 - v37: gaemboy3ds-repeat.js, gaemboy3ds-net.js: WebRTC game packets use a channel without retransmissions whose
   messages repeat unconfirmed packets as differences. Lost packets no longer freeze the game (docs/MULTIPLAYER.md).
   Test tools: udp-proxy.mjs (a network with delay and loss between two browsers), lossy-coop.sh, lossy.sh.
+- gaemboy3ds-repeat.js: while the browser holds messages back, frames wait and leave many to a message; the round
+  trip is measured from each frame's first copy (it was stuck at 60 ms); early copies only of the newest frame and
+  only while the connection keeps up. Fixes a collapse to seconds of delay on a poor connection.
+  Test tools: hotspot.mjs (a phone hotspot model), hotspot-proxy.mjs, hotspot-coop.sh, mk7-hotspot.sh,
+  hotspot-measure.sh, hotspot-replay.mjs, hotspot-report.mjs, tests/mp-hotspot.js, tests/frame-gaps.js.
